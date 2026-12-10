@@ -106,3 +106,17 @@ $RECYCLE.BIN/
 nul
 */nul
 **/nul
+
+# Pastas de agentes/CLIs de IA (Kyroon Worker e afins)
+.agents
+**/.ai-logs/
+.claude
+.claude-staging
+.codex
+.droid
+.kimi
+.kyroon
+.kyroon-staging
+.opencode
+.qwen
+.tmp
