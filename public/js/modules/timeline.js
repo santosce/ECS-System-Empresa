@@ -2,10 +2,197 @@
 // Módulo de visualização de timeline/Gantt
 // Extraído de app.js na refatoração v4.0.0
 
-import { getProfissionais, getProjetos, getAlocacoes } from '../state/app-state.js';
+import { getProfissionais, getProjetos, getAlocacoes, getProjetosByStatus } from '../state/app-state.js';
 import { formatDate } from '../core/utils.js';
 import { setOpenedFromTimeline } from '../core/navigation.js';
 import { openAlocacaoModal } from './allocations.js';
+
+// ===== ESTADO DO FILTRO DE PROFISSIONAIS (multi-seleção) =====
+let selectedProfissionais = new Set();
+let profOptions = [];          // profissionais ativos ordenados por nome
+let profFilterBound = false;   // listeners ligados uma única vez (populate roda a cada snapshot)
+let filtersBound = false;
+
+function escapeHtml(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function normalizeText(value) {
+    return String(value ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+}
+
+/**
+ * Estado de render do filtro de Profissionais. As funções de render abaixo são
+ * puras em relação ao estado: recebem `{ selected, options, searchTerm }` e só
+ * desenham. Sem argumento, usam o estado do módulo (selectedProfissionais/profOptions).
+ *  - selected:   Set|Array de ids selecionados
+ *  - options:    profissionais ativos [{ id, nome }] ordenados
+ *  - searchTerm: termo de busca (default: valor atual de #timeline-prof-search)
+ */
+function resolveProfState(state = {}) {
+    const selected = state.selected instanceof Set
+        ? state.selected
+        : new Set(state.selected ?? selectedProfissionais);
+    const options = state.options ?? profOptions;
+    const searchTerm = state.searchTerm ?? document.getElementById('timeline-prof-search')?.value ?? '';
+    return { selected, options, searchTerm };
+}
+
+/** Profissionais exibidos pela busca atual (a busca nunca altera a seleção). */
+export function getVisibleProfissionais(state) {
+    const { options, searchTerm } = resolveProfState(state);
+    const term = normalizeText(searchTerm.trim());
+    if (!term) return options;
+    return options.filter(p => normalizeText(p.nome).includes(term));
+}
+
+/** Label do trigger: "Todos" | "N selecionado(s)" | "Todos selecionados". */
+export function updateTriggerLabel(state) {
+    const label = document.getElementById('timeline-prof-trigger-label');
+    if (!label) return;
+    const { selected, options } = resolveProfState(state);
+    const count = selected.size;
+    if (count === 0) label.textContent = 'Todos';
+    else if (options.length > 0 && count === options.length) label.textContent = 'Todos selecionados';
+    else label.textContent = `${count} selecionado(s)`;
+}
+
+/**
+ * Checkbox mestre: checked quando todos os visíveis estão marcados,
+ * indeterminate quando a seleção dos visíveis é parcial.
+ * Ponto de entrada para a camada de lógica (378.2) após mudar o estado.
+ */
+export function updateSelectAllState(state) {
+    const master = document.getElementById('timeline-prof-select-all');
+    if (!master) return;
+    const resolved = resolveProfState(state);
+    const visiveis = getVisibleProfissionais(resolved);
+    const marcados = visiveis.filter(p => resolved.selected.has(p.id)).length;
+    master.disabled      = visiveis.length === 0;
+    master.checked       = visiveis.length > 0 && marcados === visiveis.length;
+    master.indeterminate = marcados > 0 && marcados < visiveis.length;
+}
+
+/** Lista de checkboxes (1 por profissional visível) em #timeline-prof-list. */
+export function renderProfissionalList(state) {
+    const list = document.getElementById('timeline-prof-list');
+    if (!list) return;
+    const resolved = resolveProfState(state);
+    const visiveis = getVisibleProfissionais(resolved);
+    if (visiveis.length === 0) {
+        list.innerHTML = '<p class="px-3 py-2 text-sm text-gray-500">Nenhum profissional encontrado.</p>';
+    } else {
+        list.innerHTML = visiveis.map(p => `
+            <label class="flex items-center gap-2 px-3 py-1.5 text-sm hover:bg-gray-100 cursor-pointer">
+                <input type="checkbox" class="timeline-prof-option rounded" value="${escapeHtml(p.id)}" ${resolved.selected.has(p.id) ? 'checked' : ''}>
+                <span class="truncate">${escapeHtml(p.nome)}</span>
+            </label>`).join('');
+    }
+    updateSelectAllState(resolved);
+}
+
+/** Chips dos selecionados (abaixo do trigger), cada um com botão de remoção. */
+export function renderChips(state) {
+    const chips = document.getElementById('timeline-prof-chips');
+    if (!chips) return;
+    const { selected, options } = resolveProfState(state);
+    chips.innerHTML = options
+        .filter(p => selected.has(p.id))
+        .map(p => `
+            <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 text-xs">
+                ${escapeHtml(p.nome)}
+                <button type="button" class="timeline-prof-chip-remove text-indigo-600 hover:text-indigo-900 font-bold leading-none" data-id="${escapeHtml(p.id)}" aria-label="Remover ${escapeHtml(p.nome)}">&times;</button>
+            </span>`).join('');
+}
+
+// Aliases internos (mantêm os chamadores existentes)
+const updateProfTriggerLabel   = () => updateTriggerLabel();
+const updateProfSelectAllState = () => updateSelectAllState();
+const renderProfList           = () => renderProfissionalList();
+const renderProfChips          = () => renderChips();
+
+/** Sincroniza lista, mestre, chips e label após qualquer mudança de seleção. */
+export function syncProfFilterUI() {
+    renderProfList();
+    renderProfChips();
+    updateProfTriggerLabel();
+}
+
+function setProfPanelOpen(open) {
+    const panel   = document.getElementById('timeline-prof-panel');
+    const trigger = document.getElementById('timeline-prof-trigger');
+    if (!panel) return;
+    panel.classList.toggle('hidden', !open);
+    trigger?.setAttribute('aria-expanded', String(open));
+    if (open) document.getElementById('timeline-prof-search')?.focus();
+}
+
+function bindProfFilter(redraw) {
+    if (profFilterBound) return;
+    const wrapper = document.getElementById('timeline-prof-filter');
+    const trigger = document.getElementById('timeline-prof-trigger');
+    const panel   = document.getElementById('timeline-prof-panel');
+    const search  = document.getElementById('timeline-prof-search');
+    const master  = document.getElementById('timeline-prof-select-all');
+    const list    = document.getElementById('timeline-prof-list');
+    const chips   = document.getElementById('timeline-prof-chips');
+    const clear   = document.getElementById('timeline-prof-clear');
+    if (!wrapper || !trigger || !panel) return;
+    profFilterBound = true;
+
+    trigger.addEventListener('click', () => setProfPanelOpen(panel.classList.contains('hidden')));
+
+    document.addEventListener('click', (e) => {
+        if (!wrapper.contains(e.target)) setProfPanelOpen(false);
+    });
+    wrapper.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') { setProfPanelOpen(false); trigger.focus(); }
+    });
+
+    // Busca filtra a lista em tempo real sem alterar a seleção
+    search?.addEventListener('input', renderProfList);
+
+    list?.addEventListener('change', (e) => {
+        const cb = e.target.closest('.timeline-prof-option');
+        if (!cb) return;
+        if (cb.checked) selectedProfissionais.add(cb.value);
+        else selectedProfissionais.delete(cb.value);
+        updateProfSelectAllState();
+        renderProfChips();
+        updateProfTriggerLabel();
+        redraw();
+    });
+
+    // "Selecionar todos" atua apenas sobre os profissionais visíveis na busca atual
+    master?.addEventListener('change', () => {
+        const visiveis = getVisibleProfissionais();
+        if (master.checked) visiveis.forEach(p => selectedProfissionais.add(p.id));
+        else visiveis.forEach(p => selectedProfissionais.delete(p.id));
+        syncProfFilterUI();
+        redraw();
+    });
+
+    clear?.addEventListener('click', () => {
+        selectedProfissionais.clear();
+        syncProfFilterUI();
+        redraw();
+    });
+
+    // Remover chip individual sem reabrir o dropdown
+    chips?.addEventListener('click', (e) => {
+        const btn = e.target.closest('.timeline-prof-chip-remove');
+        if (!btn) return;
+        e.stopPropagation();
+        selectedProfissionais.delete(btn.dataset.id);
+        syncProfFilterUI();
+        redraw();
+    });
+}
 
 // ===== DESENHAR TIMELINE CHART =====
 export function drawTimelineChart() {
@@ -21,7 +208,7 @@ export function drawTimelineChart() {
         return;
     }
 
-    const filterProf   = document.getElementById('timeline-filter-profissional')?.value || '';
+    const filterProf   = [...selectedProfissionais];
     const filterProj   = document.getElementById('timeline-filter-projeto')?.value || '';
     const filterPerfil = document.getElementById('timeline-filter-perfil')?.value || '';
     const filterStatus = document.getElementById('timeline-filter-status')?.value || '';
@@ -31,7 +218,7 @@ export function drawTimelineChart() {
         const prof = getProfissionais().find(p => p.id === a.profissionalId);
         const proj = getProjetos().find(p => p.id === a.projetoId);
         if (!prof || prof.ativo === 'Não' || !prof.nome) return false;
-        if (filterProf   && a.profissionalId !== filterProf)   return false;
+        if (filterProf.length && !filterProf.includes(a.profissionalId)) return false;
         if (filterProj   && a.projetoId      !== filterProj)   return false;
         if (filterPerfil && prof.perfil       !== filterPerfil) return false;
         if (filterStatus && proj?.status      !== filterStatus) return false;
@@ -315,27 +502,40 @@ function addTodayLineToTimeline(container, alocacoes) {
     console.log('🎉 Linha "Hoje" adicionada na timeline');
 }
 
+// ===== FILTRO DE PROJETO EM CASCATA PELO STATUS =====
+// Repopula o select de Projeto só com os projetos do status informado ('' = todos).
+// Mantém a seleção atual se o projeto ainda pertencer à lista; senão volta para "Todos".
+export function populateProjectFilterByStatus(status = '') {
+    const projSelect = document.getElementById('timeline-filter-projeto');
+    if (!projSelect) return;
+
+    const selecionado = projSelect.value;
+    const ordenados = getProjetosByStatus(status).filter(p => p.nome);
+
+    projSelect.innerHTML = '<option value="">Todos</option>' +
+        ordenados.map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.nome)}</option>`).join('');
+
+    projSelect.value = ordenados.some(p => p.id === selecionado) ? selecionado : '';
+}
+
 // ===== POPULAR FILTROS =====
 export function populateTimelineFilters() {
-    const profSelect   = document.getElementById('timeline-filter-profissional');
     const projSelect   = document.getElementById('timeline-filter-projeto');
     const perfilSelect = document.getElementById('timeline-filter-perfil');
     const timeSelect   = document.getElementById('timeline-filter-time');
     const resetBtn     = document.getElementById('timeline-reset-filters');
 
-    if (profSelect) {
-        const ativos = [...getProfissionais()]
-            .filter(p => p.ativo !== 'Não' && p.nome)
-            .sort((a, b) => (a.nome || '').localeCompare(b.nome || ''));
-        profSelect.innerHTML = '<option value="">Todos</option>' +
-            ativos.map(p => `<option value="${p.id}">${p.nome}</option>`).join('');
-    }
+    // Profissionais: dropdown multi-seleção com busca
+    profOptions = [...getProfissionais()]
+        .filter(p => p.ativo !== 'Não' && p.nome)
+        .sort((a, b) => (a.nome || '').localeCompare(b.nome || ''));
+    // Descarta da seleção quem deixou de estar ativo/existir
+    const idsAtivos = new Set(profOptions.map(p => p.id));
+    selectedProfissionais.forEach(id => { if (!idsAtivos.has(id)) selectedProfissionais.delete(id); });
+    syncProfFilterUI();
 
-    if (projSelect) {
-        const ordenados = [...getProjetos()].sort((a, b) => a.nome.localeCompare(b.nome));
-        projSelect.innerHTML = '<option value="">Todos</option>' +
-            ordenados.map(p => `<option value="${p.id}">${p.nome}</option>`).join('');
-    }
+    const statusSelect = document.getElementById('timeline-filter-status');
+    populateProjectFilterByStatus(statusSelect?.value || '');
 
     if (perfilSelect) {
         const perfis = [...new Set(getProfissionais()
@@ -362,22 +562,34 @@ export function populateTimelineFilters() {
         if (typeof google !== 'undefined' && google.visualization) drawTimelineChart();
     };
 
-    [profSelect, projSelect, perfilSelect, timeSelect].forEach(select => {
+    bindProfFilter(redraw);
+
+    // populateTimelineFilters roda a cada atualização de dados: liga os listeners uma única vez
+    if (filtersBound) return;
+    filtersBound = true;
+
+    [projSelect, perfilSelect, timeSelect].forEach(select => {
         select?.addEventListener('change', redraw);
     });
 
     resetBtn?.addEventListener('click', () => {
-        if (profSelect)   profSelect.value   = '';
+        selectedProfissionais.clear();
+        const profSearch = document.getElementById('timeline-prof-search');
+        if (profSearch) profSearch.value = '';
+        syncProfFilterUI();
         if (projSelect)   projSelect.value   = '';
         if (perfilSelect) perfilSelect.value = '';
         if (timeSelect)   timeSelect.value   = '';
-        const statusSelect = document.getElementById('timeline-filter-status');
         if (statusSelect) statusSelect.value = 'Em Andamento';
+        populateProjectFilterByStatus(statusSelect?.value || '');
         redraw();
     });
 
-    // Listener para o filtro de status (definido no HTML com opções estáticas)
-    document.getElementById('timeline-filter-status')?.addEventListener('change', redraw);
+    // Status do Projeto (opções estáticas no HTML): atualiza a lista de Projeto em cascata
+    statusSelect?.addEventListener('change', () => {
+        populateProjectFilterByStatus(statusSelect.value);
+        redraw();
+    });
 }
 
 // ===== INICIALIZAR MÓDULO =====

@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <title>Testes — timeline.js</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: monospace; background: #0f172a; color: #e2e8f0; padding: 24px; }
+    h1 { color: #7c3aed; margin-bottom: 24px; font-size: 1.4rem; }
+    h2 { color: #94a3b8; margin: 20px 0 8px; font-size: 0.85rem; text-transform: uppercase; letter-spacing: 1px; }
+    .suite { background: #1e293b; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+    .test { padding: 6px 10px; border-radius: 4px; margin: 4px 0; font-size: 0.9rem; display: flex; align-items: flex-start; gap: 10px; }
+    .pass { background: #14532d22; border-left: 3px solid #22c55e; }
+    .fail { background: #7f1d1d22; border-left: 3px solid #ef4444; }
+    .icon { font-size: 1rem; flex-shrink: 0; }
+    .msg  { flex: 1; }
+    .detail { font-size: 0.8rem; color: #f87171; margin-top: 2px; }
+    #summary { position: sticky; top: 0; background: #0f172a; padding: 12px 0 16px; display: flex; gap: 24px; font-size: 0.9rem; }
+    .s-pass { color: #22c55e; } .s-fail { color: #ef4444; }
+    #loading { color: #64748b; margin-top: 12px; }
+    #fixture { display: none; }
+  </style>
+</head>
+<body>
+  <h1>🧪 Testes — modules/timeline.js (multi-seleção de Profissionais + Projeto em cascata pelo Status)</h1>
+  <div id="summary"></div>
+  <div id="loading">⏳ Carregando testes...</div>
+  <div id="results"></div>
+
+  <!-- Fixture: mesma marcação de filtros da view Timeline em index.html -->
+  <div id="fixture">
+    <div id="timeline-prof-filter" class="relative">
+      <button type="button" id="timeline-prof-trigger" aria-expanded="false">
+        <span id="timeline-prof-trigger-label">Todos</span>
+      </button>
+      <div id="timeline-prof-panel" class="hidden">
+        <input type="text" id="timeline-prof-search">
+        <label><input type="checkbox" id="timeline-prof-select-all"> Selecionar todos</label>
+        <div id="timeline-prof-list"></div>
+        <button type="button" id="timeline-prof-clear">Limpar</button>
+      </div>
+      <div id="timeline-prof-chips"></div>
+    </div>
+    <select id="timeline-filter-projeto"><option value="">Todos</option></select>
+    <select id="timeline-filter-perfil"><option value="">Todos</option></select>
+    <select id="timeline-filter-status">
+      <option value="">Todos os Status</option>
+      <option value="Em Andamento" selected>Em Andamento</option>
+      <option value="Concluído">Concluído</option>
+    </select>
+    <select id="timeline-filter-time"><option value="">Todos os Times</option></select>
+    <button id="timeline-reset-filters">Limpar Filtros</button>
+    <div id="timeline-chart-container"></div>
+  </div>
+
+  <script type="importmap">
+  {
+    "imports": {
+      "/js/config/firebase-config.js":   "/tests/mocks/firebase-config.mock.js",
+      "/js/state/app-state.js":          "/tests/mocks/app-state.mock.js",
+      "/js/core/utils.js":               "/tests/mocks/utils.mock.js",
+      "/js/core/navigation.js":          "/tests/mocks/navigation.mock.js",
+      "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js": "/tests/mocks/firestore.mock.js"
+    }
+  }
+  </script>
+
+  <script type="module">
+    // ── Mini framework ──────────────────────────────────────────────────────
+    const results = [];
+    let currentSuite = 'Geral';
+    function suite(name) { currentSuite = name; }
+    async function test(name, fn) {
+      try { await fn(); results.push({ suite: currentSuite, name, ok: true }); }
+      catch (e) { results.push({ suite: currentSuite, name, ok: false, error: e.message }); }
+    }
+    function assert(condition, msg = 'Assertion falhou') { if (!condition) throw new Error(msg); }
+    function assertEqual(a, b, msg) {
+      if (a !== b) throw new Error(msg || `Esperado ${JSON.stringify(b)}, recebido ${JSON.stringify(a)}`);
+    }
+
+    // ── Stub do Google Charts: captura as linhas desenhadas no Gantt ────────
+    let drawnRows = [];
+    window.google = {
+      visualization: {
+        DataTable: class { constructor() { this.rows = []; } addColumn() {} addRow(r) { this.rows.push(r); } },
+        Timeline:  class { constructor() {} draw(dt) { drawnRows = dt.rows; } getSelection() { return []; } },
+        events:    { addListener() {} }
+      }
+    };
+    const ganttProfs = () => [...new Set(drawnRows.map(r => r[0]))].sort();
+
+    // ── Importar módulo real (dependências mockadas pelo import map) ────────
+    const Timeline = await import('/js/modules/timeline.js');
+    const State    = await import('/tests/mocks/app-state.mock.js');
+
+    // ── Massa de dados ─────────────────────────────────────────────────────
+    const profs = [
+      { id: 'p1', nome: 'Ana Silva',    ativo: 'Sim', perfil: 'Dev', time: 'A' },
+      { id: 'p2', nome: 'Bruno Costa',  ativo: 'Sim', perfil: 'Dev', time: 'A' },
+      { id: 'p3', nome: 'Carla Dias',   ativo: 'Sim', perfil: 'QA',  time: 'B' },
+      { id: 'p4', nome: 'Daniel Rocha', ativo: 'Sim', perfil: 'QA',  time: 'B' }
+    ];
+    const aloc = (id, profissionalId) => ({
+      id, profissionalId, projetoId: 'pr1', dataInicio: '2026-01-01', dataFim: '2026-06-30',
+      percentual: 50, horasEstimadas: 0, horasRealizadas: 0
+    });
+    State.setMockData({
+      profissionais: profs,
+      projetos: [{ id: 'pr1', nome: 'Alpha', status: 'Em Andamento' }],
+      alocacoes: [aloc('a1', 'p1'), aloc('a2', 'p2'), aloc('a3', 'p3'), aloc('a4', 'p4')]
+    });
+
+    // ── Helpers DOM ─────────────────────────────────────────────────────────
+    const $ = id => document.getElementById(id);
+    const master = () => $('timeline-prof-select-all');
+    const chipIds = () => [...$('timeline-prof-chips').querySelectorAll('.timeline-prof-chip-remove')].map(b => b.dataset.id).sort();
+    const listIds = () => [...$('timeline-prof-list').querySelectorAll('.timeline-prof-option')].map(c => c.value).sort();
+    function search(term) {
+      $('timeline-prof-search').value = term;
+      $('timeline-prof-search').dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    function toggleOption(id, checked) {
+      const cb = $('timeline-prof-list').querySelector(`.timeline-prof-option[value="${id}"]`);
+      if (!cb) throw new Error(`Opção ${id} não visível na lista`);
+      cb.checked = checked;
+      cb.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    function toggleMaster(checked) {
+      master().checked = checked;
+      master().dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    const resetAll = () => $('timeline-reset-filters').click();
+
+    Timeline.populateTimelineFilters();
+    resetAll();
+
+    // ════════════════════════════════════════════════════════════════════════
+    suite('drawTimelineChart — filtro por array de IDs');
+    // ════════════════════════════════════════════════════════════════════════
+
+    await test('sem seleção não filtra (comportamento "Todos")', () => {
+      resetAll();
+      assertEqual(ganttProfs().join(','), 'Ana Silva,Bruno Costa,Carla Dias,Daniel Rocha');
+      assertEqual($('timeline-prof-trigger-label').textContent, 'Todos');
+    });
+
+    await test('selecionar 2+ profissionais exibe as linhas de todos eles', () => {
+      resetAll();
+      toggleOption('p1', true);
+      toggleOption('p3', true);
+      assertEqual(ganttProfs().join(','), 'Ana Silva,Carla Dias');
+      assertEqual(chipIds().join(','), 'p1,p3');
+      assertEqual($('timeline-prof-trigger-label').textContent, '2 selecionado(s)');
+    });
+
+    await test('desmarcar um item remove apenas a linha dele', () => {
+      resetAll();
+      toggleOption('p1', true); toggleOption('p2', true);
+      toggleOption('p1', false);
+      assertEqual(ganttProfs().join(','), 'Bruno Costa');
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Busca — afeta só a visualização, nunca o Set');
+    // ════════════════════════════════════════════════════════════════════════
+
+    await test('busca filtra a lista em tempo real (sem acento/maiúsculas)', () => {
+      resetAll();
+      search('BRU');
+      assertEqual(listIds().join(','), 'p2');
+    });
+
+    await test('busca não perde seleção já feita', () => {
+      resetAll();
+      toggleOption('p1', true); toggleOption('p2', true);
+      search('carla');
+      assertEqual(chipIds().join(','), 'p1,p2', 'Chips devem manter a seleção');
+      assertEqual(ganttProfs().join(','), 'Ana Silva,Bruno Costa', 'Gantt deve manter a seleção');
+      search('');
+      const marcados = [...$('timeline-prof-list').querySelectorAll('.timeline-prof-option:checked')].map(c => c.value).sort();
+      assertEqual(marcados.join(','), 'p1,p2');
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
+    suite('"Selecionar todos" — restrito aos visíveis + indeterminate');
+    // ════════════════════════════════════════════════════════════════════════
+
+    await test('com busca ativa marca apenas os visíveis (não a lista completa)', () => {
+      resetAll();
+      search('an');                 // Ana Silva, Daniel Rocha
+      toggleMaster(true);
+      assertEqual(chipIds().join(','), 'p1,p4');
+      assertEqual(ganttProfs().join(','), 'Ana Silva,Daniel Rocha');
+      assert(master().checked && !master().indeterminate, 'Mestre checked com todos os visíveis marcados');
+    });
+
+    await test('fica indeterminate quando a seleção dos visíveis é parcial', () => {
+      resetAll();
+      search('an');
+      toggleOption('p1', true);
+      assert(master().indeterminate, 'Esperado indeterminate=true');
+      assert(!master().checked, 'Esperado checked=false');
+    });
+
+    await test('limpar a busca recalcula o mestre sobre a nova lista visível', () => {
+      resetAll();
+      search('an'); toggleMaster(true);
+      search('');                   // 2 de 4 visíveis
+      assert(master().indeterminate, 'Esperado indeterminate com 2/4');
+    });
+
+    await test('desmarcar com busca ativa remove só os visíveis', () => {
+      resetAll();
+      toggleOption('p2', true);     // Bruno fora da busca
+      search('an'); toggleMaster(true);
+      toggleMaster(false);
+      assertEqual(chipIds().join(','), 'p2');
+      assert(!master().checked && !master().indeterminate, 'Mestre limpo para os visíveis');
+    });
+
+    await test('sem busca, marcar todos seleciona a lista completa', () => {
+      resetAll();
+      toggleMaster(true);
+      assertEqual(chipIds().join(','), 'p1,p2,p3,p4');
+      assertEqual($('timeline-prof-trigger-label').textContent, 'Todos selecionados');
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Sincronização — chips e "Limpar"');
+    // ════════════════════════════════════════════════════════════════════════
+
+    await test('remover chip tira o profissional sem reabrir o dropdown', () => {
+      resetAll();
+      toggleOption('p1', true); toggleOption('p2', true);
+      $('timeline-prof-panel').classList.add('hidden');
+      $('timeline-prof-chips').querySelector('.timeline-prof-chip-remove[data-id="p1"]').click();
+      assertEqual(chipIds().join(','), 'p2');
+      assertEqual(ganttProfs().join(','), 'Bruno Costa');
+      assert($('timeline-prof-panel').classList.contains('hidden'), 'Dropdown não deve abrir');
+      assert(master().indeterminate, 'Mestre sincronizado (1/4 = indeterminate)');
+    });
+
+    await test('remover o último chip deixa o mestre limpo', () => {
+      resetAll();
+      search('an'); toggleMaster(true);
+      $('timeline-prof-chips').querySelector('.timeline-prof-chip-remove[data-id="p1"]').click();
+      assert(master().indeterminate, 'Parcial após remover 1 de 2 visíveis');
+      $('timeline-prof-chips').querySelector('.timeline-prof-chip-remove[data-id="p4"]').click();
+      assert(!master().checked && !master().indeterminate, 'Mestre limpo');
+    });
+
+    await test('"Limpar" esvazia o Set e o mestre', () => {
+      resetAll();
+      toggleMaster(true);
+      $('timeline-prof-clear').click();
+      assertEqual(chipIds().length, 0);
+      assert(!master().checked && !master().indeterminate, 'Mestre limpo');
+      assertEqual($('timeline-prof-trigger-label').textContent, 'Todos');
+      assertEqual(ganttProfs().length, 4, 'Gantt volta a exibir todos');
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Reset geral (timeline-reset-filters)');
+    // ════════════════════════════════════════════════════════════════════════
+
+    await test('reset limpa selectedProfissionais, busca e UI', () => {
+      toggleOption('p1', true);
+      search('an'); toggleMaster(true);
+      resetAll();
+      assertEqual(chipIds().length, 0, 'Sem chips');
+      assertEqual($('timeline-prof-search').value, '', 'Busca limpa');
+      assertEqual(listIds().length, 4, 'Lista completa');
+      assert(!master().checked && !master().indeterminate, 'Mestre limpo');
+      assertEqual($('timeline-prof-trigger-label').textContent, 'Todos');
+      assertEqual(ganttProfs().length, 4, 'Gantt sem filtro de profissional');
+    });
+
+    await test('repopular filtros descarta da seleção profissional inativado', () => {
+      resetAll();
+      toggleOption('p1', true); toggleOption('p2', true);
+      State.setProfissionais(profs.map(p => p.id === 'p2' ? { ...p, ativo: 'Não' } : p));
+      Timeline.populateTimelineFilters();
+      assertEqual(chipIds().join(','), 'p1');
+      State.setProfissionais(profs);
+      Timeline.populateTimelineFilters();
+      resetAll();
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
+    suite('US2 — Projeto em cascata pelo Status do Projeto');
+    // ════════════════════════════════════════════════════════════════════════
+
+    const projsCascata = [
+      { id: 'pr1', nome: 'Alpha', status: 'Em Andamento' },
+      { id: 'pr2', nome: 'Beta',  status: 'Concluído' },
+      { id: 'pr3', nome: 'Gama',  status: 'Em Andamento' }
+    ];
+    const projOptIds = () => [...$('timeline-filter-projeto').options].map(o => o.value).filter(Boolean).sort();
+    function setStatus(v) {
+      $('timeline-filter-status').value = v;
+      $('timeline-filter-status').dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    function setProjeto(v) {
+      $('timeline-filter-projeto').value = v;
+      $('timeline-filter-projeto').dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    State.setProjetos(projsCascata);
+    State.setAlocacoes([aloc('a1', 'p1'), aloc('a2', 'p2'), aloc('a3', 'p3'), aloc('a4', 'p4'),
+      { ...aloc('a5', 'p3'), projetoId: 'pr2' }, { ...aloc('a6', 'p4'), projetoId: 'pr3' }]);
+    Timeline.populateTimelineFilters();
+    resetAll();
+
+    await test('load inicial lista só projetos do status padrão "Em Andamento"', () => {
+      assertEqual($('timeline-filter-status').value, 'Em Andamento');
+      assertEqual(projOptIds().join(','), 'pr1,pr3');
+    });
+
+    await test('trocar o Status atualiza a lista de Projeto instantaneamente', () => {
+      resetAll();
+      setStatus('Concluído');
+      assertEqual(projOptIds().join(','), 'pr2');
+      setStatus('');
+      assertEqual(projOptIds().join(','), 'pr1,pr2,pr3', '"Todos os Status" lista todos');
+    });
+
+    await test('projeto fora do novo status é desmarcado automaticamente', () => {
+      resetAll();
+      setProjeto('pr1');
+      setStatus('Concluído');
+      assertEqual($('timeline-filter-projeto').value, '', 'Seleção deve voltar para "Todos"');
+      assertEqual(ganttProfs().join(','), 'Carla Dias', 'Gantt reflete só o status Concluído');
+    });
+
+    await test('projeto que continua no novo status permanece selecionado', () => {
+      resetAll();
+      setProjeto('pr3');
+      setStatus('');
+      assertEqual($('timeline-filter-projeto').value, 'pr3');
+      assertEqual(ganttProfs().join(','), 'Daniel Rocha');
+    });
+
+    await test('repopular filtros (atualização de dados) respeita o status e a seleção', () => {
+      resetAll();
+      setProjeto('pr3');
+      Timeline.populateTimelineFilters();
+      assertEqual(projOptIds().join(','), 'pr1,pr3');
+      assertEqual($('timeline-filter-projeto').value, 'pr3');
+    });
+
+    await test('"Limpar Filtros" reseta tudo e volta Status para "Em Andamento"', () => {
+      setStatus('Concluído');
+      setProjeto('pr2');
+      toggleOption('p3', true);
+      resetAll();
+      assertEqual($('timeline-filter-status').value, 'Em Andamento');
+      assertEqual($('timeline-filter-projeto').value, '');
+      assertEqual(projOptIds().join(','), 'pr1,pr3', 'Lista de projetos volta ao status padrão');
+      assertEqual(chipIds().length, 0, 'Multi-seleção limpa');
+    });
+
+    await test('filtros continuam combináveis (AND): status + projeto + profissional', () => {
+      resetAll();
+      setStatus('');
+      toggleOption('p4', true);
+      assertEqual(ganttProfs().join(','), 'Daniel Rocha');
+      setProjeto('pr1');
+      assertEqual(drawnRows.length, 1, 'Só a alocação de Daniel no Alpha');
+      drawnRows = [];
+      setStatus('Concluído');   // Alpha sai da lista → projeto resetado; Daniel não tem alocação Concluída
+      assertEqual(drawnRows.length, 0);
+      assertEqual($('timeline-filter-projeto').value, '');
+      resetAll();
+    });
+
+    // ── Render ──────────────────────────────────────────────────────────────
+    document.getElementById('loading').remove();
+    renderResults();
+
+    function renderResults() {
+      const container = document.getElementById('results');
+      const summary   = document.getElementById('summary');
+      container.innerHTML = '';
+      const pass = results.filter(r =>  r.ok).length;
+      const fail = results.filter(r => !r.ok).length;
+      summary.innerHTML = `
+        <span class="s-pass">✔ ${pass} passaram</span>
+        <span class="s-fail">✘ ${fail} falharam</span>
+        <span style="color:#64748b">∑ ${results.length} total</span>
+        ${fail === 0 ? '<span style="color:#22c55e;font-weight:bold">🎉 Todos OK!</span>' : ''}
+      `;
+      const bySuite = {};
+      results.forEach(r => { (bySuite[r.suite] = bySuite[r.suite] || []).push(r); });
+      for (const [suiteName, tests] of Object.entries(bySuite)) {
+        const div = document.createElement('div');
+        div.className = 'suite';
+        div.innerHTML = `<h2>${suiteName}</h2>`;
+        tests.forEach(t => {
+          const row = document.createElement('div');
+          row.className = `test ${t.ok ? 'pass' : 'fail'}`;
+          row.innerHTML = `
+            <span class="icon">${t.ok ? '✔' : '✘'}</span>
+            <div class="msg">
+              ${t.name}
+              ${t.error ? `<div class="detail">⚠ ${t.error}</div>` : ''}
+            </div>`;
+          div.appendChild(row);
+        });
+        container.appendChild(div);
+      }
+    }
+  </script>
+</body>
+</html>

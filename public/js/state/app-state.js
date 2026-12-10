@@ -74,6 +74,20 @@ export function getProjetosAtivos() {
     return appState.projetos.filter(p => p.status !== 'Concluído');
 }
 
+/**
+ * Retorna os projetos filtrados por status, ordenados por nome.
+ * status vazio/ausente → todos os projetos (inclui legados sem `status`).
+ * Não altera appState.projetos (retorna nova lista).
+ * @param {string} [status]
+ * @returns {Array<Object>}
+ */
+export function getProjetosByStatus(status) {
+    const base = status
+        ? appState.projetos.filter(p => p.status === status)
+        : [...appState.projetos];
+    return base.sort((a, b) => (a.nome || '').localeCompare(b.nome || ''));
+}
+
 export function getAlocacoesByProfissional(profissionalId) {
     return appState.alocacoes.filter(a => a.profissionalId === profissionalId);
 }

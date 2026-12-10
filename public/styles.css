@@ -315,13 +315,13 @@ tr:hover {
 }
 
 /* Estilo para os filtros da timeline */
-#timeline-filter-profissional,
+#timeline-prof-trigger,
 #timeline-filter-projeto,
 #timeline-filter-perfil {
     transition: border-color 0.2s ease-in-out;
 }
 
-#timeline-filter-profissional:focus,
+#timeline-prof-trigger:focus,
 #timeline-filter-projeto:focus,
 #timeline-filter-perfil:focus {
     border-color: #4f46e5;
