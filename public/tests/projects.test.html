@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <title>Testes — projects.js</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: monospace; background: #0f172a; color: #e2e8f0; padding: 24px; }
+    h1 { color: #7c3aed; margin-bottom: 24px; font-size: 1.4rem; }
+    h2 { color: #94a3b8; margin: 20px 0 8px; font-size: 0.85rem; text-transform: uppercase; letter-spacing: 1px; }
+    .suite { background: #1e293b; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+    .test { padding: 6px 10px; border-radius: 4px; margin: 4px 0; font-size: 0.9rem; display: flex; align-items: flex-start; gap: 10px; }
+    .pass { background: #14532d22; border-left: 3px solid #22c55e; }
+    .fail { background: #7f1d1d22; border-left: 3px solid #ef4444; }
+    .icon { font-size: 1rem; flex-shrink: 0; }
+    .msg  { flex: 1; }
+    .detail { font-size: 0.8rem; color: #f87171; margin-top: 2px; }
+    #summary { position: sticky; top: 0; background: #0f172a; padding: 12px 0 16px; display: flex; gap: 24px; font-size: 0.9rem; }
+    .s-pass { color: #22c55e; } .s-fail { color: #ef4444; }
+    #loading { color: #64748b; margin-top: 12px; }
+  </style>
+</head>
+<body>
+  <h1>🧪 Testes — modules/projects.js (Nº Oportunidade — US 35441)</h1>
+  <div id="summary"></div>
+  <div id="loading">⏳ Carregando testes...</div>
+  <div id="results"></div>
+
+  <!-- Fixture: markup mínimo da Lista de Projetos e do #projeto-modal -->
+  <div id="fixture" style="display:none">
+    <input id="projetos-filter-nome" value="">
+    <input id="projetos-filter-cliente" value="">
+    <input id="projetos-filter-oportunidade" maxlength="30" value="">
+    <select id="projetos-filter-status">
+      <option value="">Todos</option><option value="Em Andamento">Em Andamento</option><option value="Concluído">Concluído</option>
+    </select>
+    <table><tbody id="projetos-table-body"></tbody></table>
+    <div id="projeto-modal" class="hidden">
+      <form id="projeto-form">
+        <input type="hidden" id="projeto-id">
+        <h2 id="projeto-modal-title"></h2>
+        <input id="nome-projeto"><input id="cliente">
+        <input id="nr-oportunidade" maxlength="30">
+        <select id="tipo-projeto"><option>Direto</option><option>Indireto</option></select>
+        <input id="horas-estimadas-projeto"><input id="inicio-previsto"><input id="fim-previsto">
+        <input id="inicio-real"><input id="fim-real">
+        <select id="status-projeto"><option>Não Iniciado</option><option>Em Andamento</option><option>Concluído</option></select>
+      </form>
+    </div>
+  </div>
+
+  <script type="importmap">
+  {
+    "imports": {
+      "/js/config/firebase-config.js":   "/tests/mocks/firebase-config.mock.js",
+      "/js/state/app-state.js":          "/tests/mocks/app-state.mock.js",
+      "/js/core/utils.js":               "/tests/mocks/utils.mock.js",
+      "/js/core/auth.js":                "/tests/mocks/auth.mock.js",
+      "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js": "/tests/mocks/firestore.mock.js"
+    }
+  }
+  </script>
+
+  <script type="module">
+    // ── Mini framework ──────────────────────────────────────────────────────
+    const results = [];
+    let currentSuite = 'Geral';
+    function suite(name) { currentSuite = name; }
+    async function test(name, fn) {
+      try { await fn(); results.push({ suite: currentSuite, name, ok: true }); }
+      catch (e) { results.push({ suite: currentSuite, name, ok: false, error: e.message }); }
+    }
+    function assert(c, msg = 'Assertion falhou') { if (!c) throw new Error(msg); }
+    function assertEqual(a, b, msg) {
+      if (a !== b) throw new Error(msg || `Esperado ${JSON.stringify(b)}, recebido ${JSON.stringify(a)}`);
+    }
+
+    import * as P from '/js/modules/projects.js';
+    import { setMockData } from '/js/state/app-state.js';
+
+    const $ = id => document.getElementById(id);
+    const PROJS = [
+      { id: 'p1', nome: 'Alpha', cliente: 'ACME', status: 'Em Andamento', nrOportunidade: 'EP261076', inicioPrevisto: '2026-01-01', fimPrevisto: '2026-06-30' },
+      { id: 'p2', nome: 'Beta',  cliente: 'ACME', status: 'Concluído',    nrOportunidade: 'EP250010', inicioPrevisto: '2025-01-01', fimPrevisto: '2025-06-30' },
+      { id: 'p3', nome: 'Gama',  cliente: 'Foo',  status: 'Em Andamento', inicioPrevisto: '2026-01-01', fimPrevisto: '2026-12-31' },
+      { id: 'p4', nome: 'Delta', cliente: 'Foo',  status: 'Em Andamento', nrOportunidade: 'EP262000', inicioPrevisto: '2026-01-01', fimPrevisto: '2026-12-31' },
+    ];
+    function resetFilters() {
+      ['projetos-filter-nome', 'projetos-filter-cliente', 'projetos-filter-oportunidade'].forEach(id => $(id).value = '');
+      $('projetos-filter-status').value = '';
+    }
+    function rowNames() {
+      return [...$('projetos-table-body').querySelectorAll('tr')].map(tr => tr.cells[0].textContent.trim()).filter(Boolean);
+    }
+    function cellOportunidade(nome) {
+      const tr = [...$('projetos-table-body').querySelectorAll('tr')].find(t => t.cells[0].textContent.trim() === nome);
+      return tr ? tr.cells[2].textContent.trim() : undefined;
+    }
+    function fillModal(v) {
+      $('nome-projeto').value = v.nome; $('cliente').value = v.cliente;
+      $('inicio-previsto').value = v.inicio || '2026-01-01'; $('fim-previsto').value = v.fim || '2026-06-30';
+      $('status-projeto').value = v.status || 'Não Iniciado';
+      $('nr-oportunidade').value = v.nr ?? '';
+    }
+    const fakeEvent = { preventDefault() {} };
+
+    // ── RN02/RN03 — normalização ────────────────────────────────────────────
+    suite('RN02/RN03 — normalizeNrOportunidade');
+    await test('Preserva letras e zeros à esquerda', () => assertEqual(P.normalizeNrOportunidade('EP000123'), 'EP000123'));
+    await test('Remove espaços no início/fim', () => assertEqual(P.normalizeNrOportunidade('  EP261076 '), 'EP261076'));
+    await test('Vazio / só espaços → null', () => {
+      assertEqual(P.normalizeNrOportunidade(''), null);
+      assertEqual(P.normalizeNrOportunidade('   '), null);
+      assertEqual(P.normalizeNrOportunidade(undefined), null);
+    });
+    await test('Corta em 30 caracteres', () => assertEqual(P.normalizeNrOportunidade('X'.repeat(40)).length, 30));
+
+    // ── Cenário 5 — maxlength ───────────────────────────────────────────────
+    suite('Cenário 5 — limite de 30 caracteres no campo');
+    await test('#nr-oportunidade tem maxlength=30', () => assertEqual($('nr-oportunidade').maxLength, 30));
+
+    // ── Cenários 1, 2, 4 — coluna na lista ──────────────────────────────────
+    suite('Coluna Nº Oportunidade (Cenários 1, 2 e 4)');
+    setMockData({ projetos: PROJS.map(p => ({ ...p })) });
+    resetFilters();
+    P.renderProjetos();
+    await test('Exibe o número cadastrado', () => assertEqual(cellOportunidade('Alpha'), 'EP261076'));
+    await test('Projeto sem número (antigo) exibe "—"', () => assertEqual(cellOportunidade('Gama'), '—'));
+    await test('Linha tem 9 colunas', () => assertEqual($('projetos-table-body').querySelector('tr').cells.length, 9));
+    await test('Estado vazio usa colspan=9', () => {
+      $('projetos-filter-nome').value = 'inexistente';
+      P.renderProjetos();
+      assertEqual($('projetos-table-body').querySelector('td').colSpan, 9);
+      resetFilters();
+    });
+    await test('Valor com HTML é escapado', () => {
+      setMockData({ projetos: [{ id: 'x', nome: 'X', nrOportunidade: '<b>EP1</b>' }] });
+      P.renderProjetos();
+      assertEqual(cellOportunidade('X'), '<b>EP1</b>');
+      assert(!$('projetos-table-body').querySelector('b'), 'HTML não deveria ser interpretado');
+      setMockData({ projetos: PROJS.map(p => ({ ...p })) });
+    });
+
+    // ── Cenários 6, 7, 8 — filtro ───────────────────────────────────────────
+    suite('Filtro Nº Oportunidade (Cenários 6, 7 e 8)');
+    await test('Cenário 6 — "ep2610" encontra só EP261076', () => {
+      resetFilters(); $('projetos-filter-oportunidade').value = 'ep2610';
+      P.renderProjetos();
+      assertEqual(rowNames().join(','), 'Alpha');
+    });
+    await test('Trecho numérico "261" encontra EP261076', () => {
+      resetFilters(); $('projetos-filter-oportunidade').value = '261';
+      P.renderProjetos();
+      assertEqual(rowNames().join(','), 'Alpha');
+    });
+    await test('Cenário 7 — combinado com Status (E)', () => {
+      resetFilters(); $('projetos-filter-status').value = 'Em Andamento'; $('projetos-filter-oportunidade').value = 'EP26';
+      P.renderProjetos();
+      assertEqual(rowNames().join(','), 'Alpha,Delta');
+    });
+    await test('Projeto sem número não aparece com filtro preenchido', () => {
+      resetFilters(); $('projetos-filter-oportunidade').value = 'EP';
+      P.renderProjetos();
+      assert(!rowNames().includes('Gama'));
+    });
+    await test('Cenário 8 — limpar o filtro volta a mostrar os sem número', () => {
+      resetFilters(); $('projetos-filter-status').value = 'Em Andamento';
+      P.renderProjetos();
+      assertEqual(rowNames().join(','), 'Alpha,Delta,Gama');
+    });
+
+    // ── Persistência — saveProjeto ──────────────────────────────────────────
+    suite('Persistência — saveProjeto (Cenários 1, 2 e 3)');
+    await test('Cenário 1 — novo projeto grava nrOportunidade', async () => {
+      P.openProjetoModal();
+      fillModal({ nome: 'Novo', cliente: 'ACME', nr: ' EP261076 ' });
+      await P.saveProjeto(fakeEvent);
+      assertEqual(window.__testLastWrite.op, 'addDoc');
+      assertEqual(window.__testLastWrite.data.nrOportunidade, 'EP261076');
+    });
+    await test('Cenário 2 — sem número grava null', async () => {
+      P.openProjetoModal();
+      fillModal({ nome: 'Novo2', cliente: 'ACME', nr: '' });
+      await P.saveProjeto(fakeEvent);
+      assertEqual(window.__testLastWrite.data.nrOportunidade, null);
+    });
+    await test('Cenário 3 — editar só o Status preserva o número (RN06)', async () => {
+      P.openProjetoModal('p1');
+      assertEqual($('nr-oportunidade').value, 'EP261076', 'Modal deve carregar o número');
+      $('status-projeto').value = 'Concluído';
+      await P.saveProjeto(fakeEvent);
+      assertEqual(window.__testLastWrite.op, 'setDoc');
+      assertEqual(window.__testLastWrite.data.nrOportunidade, 'EP261076');
+      assertEqual(window.__testLastWrite.data.status, 'Concluído');
+    });
+    await test('Cenário 4 — valor acima de 30 caracteres grava só 30 (defesa além do maxlength)', async () => {
+      P.openProjetoModal();
+      fillModal({ nome: 'Novo3', cliente: 'ACME', nr: 'EP' + '9'.repeat(40) });
+      await P.saveProjeto(fakeEvent);
+      const v = window.__testLastWrite.data.nrOportunidade;
+      assertEqual(v.length, 30);
+      assertEqual(v, ('EP' + '9'.repeat(40)).slice(0, 30));
+    });
+    await test('Nº Oportunidade não é obrigatório nem bloqueia duplicado (RN01/RN04)', async () => {
+      P.openProjetoModal();
+      fillModal({ nome: 'Novo4', cliente: 'ACME', nr: 'EP261076' });
+      window.__testLastWrite = null;
+      await P.saveProjeto(fakeEvent);
+      assert(window.__testLastWrite, 'Salvamento não deveria ser bloqueado por número repetido');
+      assertEqual(window.__testLastWrite.data.nrOportunidade, 'EP261076');
+    });
+    await test('Editar projeto antigo (sem número) mantém null', async () => {
+      P.openProjetoModal('p3');
+      assertEqual($('nr-oportunidade').value, '');
+      await P.saveProjeto(fakeEvent);
+      assertEqual(window.__testLastWrite.data.nrOportunidade, null);
+    });
+
+    // ── Execução ──────────────────────────────────────────────────────────
+    document.getElementById('loading').remove();
+    renderResults();
+    window.__testResults = results;
+    document.title = `${results.filter(r => !r.ok).length === 0 ? 'PASS' : 'FAIL'} ${results.filter(r => r.ok).length}/${results.length}`;
+
+    function renderResults() {
+      const container = document.getElementById('results');
+      const summary   = document.getElementById('summary');
+      container.innerHTML = '';
+
+      const pass  = results.filter(r =>  r.ok).length;
+      const fail  = results.filter(r => !r.ok).length;
+
+      summary.innerHTML = `
+        <span class="s-pass">✔ ${pass} passaram</span>
+        <span class="s-fail">✘ ${fail} falharam</span>
+        <span style="color:#64748b">∑ ${results.length} total</span>
+        ${fail === 0 ? '<span style="color:#22c55e;font-weight:bold">🎉 Todos OK!</span>' : ''}
+      `;
+
+      const bySuite = {};
+      results.forEach(r => { (bySuite[r.suite] = bySuite[r.suite] || []).push(r); });
+
+      for (const [suiteName, tests] of Object.entries(bySuite)) {
+        const div = document.createElement('div');
+        div.className = 'suite';
+        div.innerHTML = `<h2>${suiteName}</h2>`;
+        tests.forEach(t => {
+          const row = document.createElement('div');
+          row.className = `test ${t.ok ? 'pass' : 'fail'}`;
+          row.innerHTML = `
+            <span class="icon">${t.ok ? '✔' : '✘'}</span>
+            <div class="msg">
+              ${t.name}
+              ${t.error ? `<div class="detail">⚠ ${t.error}</div>` : ''}
+            </div>
+          `;
+          div.appendChild(row);
+        });
+        container.appendChild(div);
+      }
+    }
+  </script>
+</body>
+</html>

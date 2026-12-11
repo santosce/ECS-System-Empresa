@@ -232,7 +232,11 @@ function setupFirestoreListeners() {
 
     // Listener para Projetos
     const unsubProj = onSnapshot(collection(getDb(), getCollectionPath('projetos')), (snapshot) => {
-        setProjetos(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+        // Projetos antigos (sem o atributo) são tratados como nrOportunidade = null
+        setProjetos(snapshot.docs.map(doc => {
+            const data = doc.data();
+            return { id: doc.id, ...data, nrOportunidade: data.nrOportunidade ?? null };
+        }));
         if (typeof renderProjetos === 'function') renderProjetos();
         if (typeof updateDashboard === 'function') updateDashboard();
         updateTablesView();
@@ -309,6 +313,7 @@ function clearFirestoreListeners() {
 
     document.getElementById('projetos-filter-nome')?.addEventListener('input', debounce(renderProjetos, 300));
     document.getElementById('projetos-filter-cliente')?.addEventListener('input', debounce(renderProjetos, 300));
+    document.getElementById('projetos-filter-oportunidade')?.addEventListener('input', debounce(renderProjetos, 300));
     document.getElementById('projetos-filter-tipo')?.addEventListener('change', renderProjetos);
     document.getElementById('projetos-filter-status')?.addEventListener('change', renderProjetos);
     

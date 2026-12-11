@@ -1,7 +1,7 @@
 // Mock do firebase-firestore para testes
 export function collection(db, path) { return { _path: path }; }
-export function addDoc(ref, data)    { return Promise.resolve({ id: 'new-id' }); }
-export function setDoc(ref, data)    { return Promise.resolve(); }
+export function addDoc(ref, data)    { window.__testLastWrite = { op: 'addDoc', ref, data }; return Promise.resolve({ id: 'new-id' }); }
+export function setDoc(ref, data)    { window.__testLastWrite = { op: 'setDoc', ref, data }; return Promise.resolve(); }
 export function deleteDoc(ref) {
     window.__testDeleteDocCalled = true;
     return Promise.resolve();

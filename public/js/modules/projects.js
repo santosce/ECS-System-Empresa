@@ -23,6 +23,25 @@ function getStatusBadge(status) {
     return `<span class="px-2 py-1 rounded-full text-xs font-medium ${cls}">${status || '—'}</span>`;
 }
 
+// ===== Nº OPORTUNIDADE =====
+export const NR_OPORTUNIDADE_MAX = 30;
+
+// RN02/RN03: texto livre, trim, máx. 30 caracteres; vazio → null
+export function normalizeNrOportunidade(value) {
+    if (value === null || value === undefined) return null;
+    const v = String(value).trim().slice(0, NR_OPORTUNIDADE_MAX);
+    return v || null;
+}
+
+function escapeHtml(str) {
+    return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
 // ===== RENDERIZAR TABELA DE PROJETOS =====
 export function renderProjetos() {
     const tbody = document.getElementById('projetos-table-body');
@@ -35,6 +54,7 @@ export function renderProjetos() {
     const nomeFilter    = document.getElementById('projetos-filter-nome')?.value.toLowerCase() || '';
     const clienteFilter = document.getElementById('projetos-filter-cliente')?.value.toLowerCase() || '';
     const statusFilter  = document.getElementById('projetos-filter-status')?.value || '';
+    const oportunidadeFilter = (document.getElementById('projetos-filter-oportunidade')?.value || '').trim().toLowerCase();
 
     let projetosFiltrados = getProjetos().sort((a, b) => (a.nome || '').localeCompare(b.nome || ''));
 
@@ -56,8 +76,15 @@ export function renderProjetos() {
         );
     }
 
+    // RN07: trecho, sem diferenciar maiúsculas/minúsculas; projetos sem número ficam de fora
+    if (oportunidadeFilter) {
+        projetosFiltrados = projetosFiltrados.filter(p =>
+            (p.nrOportunidade || '').toLowerCase().includes(oportunidadeFilter)
+        );
+    }
+
     if (projetosFiltrados.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="8" class="px-6 py-4 text-center text-gray-400 text-sm">Nenhum projeto encontrado.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="9" class="px-6 py-4 text-center text-gray-400 text-sm">Nenhum projeto encontrado.</td></tr>`;
         return;
     }
 
@@ -65,6 +92,7 @@ export function renderProjetos() {
         <tr class="hover:bg-gray-50">
             <td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">${proj.nome || '—'}</td>
             <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">${proj.cliente || '—'}</td>
+            <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">${proj.nrOportunidade ? escapeHtml(proj.nrOportunidade) : '—'}</td>
             <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">${proj.tipo || '—'}</td>
             <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">${formatDate(proj.inicioPrevisto) || '—'}</td>
             <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">${formatDate(proj.fimPrevisto) || '—'}</td>
@@ -104,6 +132,7 @@ export function openProjetoModal(projId = null) {
         document.getElementById('projeto-id').value              = projId;
         document.getElementById('nome-projeto').value            = proj.nome || '';
         document.getElementById('cliente').value                 = proj.cliente || '';
+        document.getElementById('nr-oportunidade').value         = proj.nrOportunidade || '';
         document.getElementById('tipo-projeto').value            = proj.tipo || 'Direto';
         document.getElementById('horas-estimadas-projeto').value = proj.horasEstimadasProjeto || '';
         document.getElementById('inicio-previsto').value         = proj.inicioPrevisto || '';
@@ -135,6 +164,8 @@ export async function saveProjeto(event) {
     const projData = {
         nome:                  document.getElementById('nome-projeto').value.trim(),
         cliente:               document.getElementById('cliente').value.trim(),
+        // RN06: setDoc sem merge regrava o documento — o campo precisa estar aqui
+        nrOportunidade:        normalizeNrOportunidade(document.getElementById('nr-oportunidade')?.value),
         tipo:                  document.getElementById('tipo-projeto').value,
         horasEstimadasProjeto: parseInt(document.getElementById('horas-estimadas-projeto').value) || 0,
         inicioPrevisto:        document.getElementById('inicio-previsto').value,
@@ -235,7 +266,7 @@ export function initializeProjectsModule() {
         });
     }
 
-    // Nota: Os listeners dos filtros (projetos-filter-nome, cliente, status)
+    // Nota: Os listeners dos filtros (projetos-filter-nome, cliente, oportunidade, tipo, status)
     // já são configurados pelo app.js — não duplicar aqui.
 }
 
