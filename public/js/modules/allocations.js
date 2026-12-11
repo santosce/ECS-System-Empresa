@@ -6,74 +6,12 @@ import { getDb } from '../config/firebase-config.js';
 import { getProfissionais, getProjetos, getAlocacoes } from '../state/app-state.js';
 import { showNotification, getCollectionPath, formatDate } from '../core/utils.js';
 import { setOpenedFromTimeline } from '../core/navigation.js';
+import { calcularDiasUteis } from '../core/business-days.js';
 
 // Importações Firebase
 import { collection, addDoc, setDoc, deleteDoc, doc } from 'https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js';
 
-// ===== FERIADOS E DIAS ÚTEIS =====
-function getFeriadosNacionais(ano) {
-    const feriadosFixos = [
-        `${ano}-01-01`, `${ano}-04-21`, `${ano}-05-01`, `${ano}-09-07`,
-        `${ano}-10-12`, `${ano}-11-02`, `${ano}-11-15`, `${ano}-11-20`, `${ano}-12-25`
-    ];
-
-    const a = ano % 19;
-    const b = Math.floor(ano / 100);
-    const c = ano % 100;
-    const d = Math.floor(b / 4);
-    const e = b % 4;
-    const f = Math.floor((b + 8) / 25);
-    const g = Math.floor((b - f + 1) / 3);
-    const h = (19 * a + b - d - g + 15) % 30;
-    const i = Math.floor(c / 4);
-    const k = c % 4;
-    const l = (32 + 2 * e + 2 * i - h - k) % 7;
-    const m = Math.floor((a + 11 * h + 22 * l) / 451);
-    const mes = Math.floor((h + l - 7 * m + 114) / 31);
-    const dia = ((h + l - 7 * m + 114) % 31) + 1;
-
-    const pascoa = new Date(ano, mes - 1, dia);
-    const sextaSanta = new Date(pascoa);
-    sextaSanta.setDate(pascoa.getDate() - 2);
-    const carnaval = new Date(pascoa);
-    carnaval.setDate(pascoa.getDate() - 47);
-    const corpus = new Date(pascoa);
-    corpus.setDate(pascoa.getDate() + 60);
-
-    const feriadosMoveis = [
-        sextaSanta.toISOString().split('T')[0],
-        carnaval.toISOString().split('T')[0],
-        corpus.toISOString().split('T')[0]
-    ];
-
-    return [...feriadosFixos, ...feriadosMoveis];
-}
-
-function calcularDiasUteis(dataInicio, dataFim) {
-    const inicio = new Date(dataInicio + 'T00:00:00');
-    const fim = new Date(dataFim + 'T00:00:00');
-
-    const anos = new Set();
-    for (let d = new Date(inicio); d <= fim; d.setDate(d.getDate() + 1)) {
-        anos.add(d.getFullYear());
-    }
-
-    const todosFeriados = new Set();
-    anos.forEach(ano => {
-        getFeriadosNacionais(ano).forEach(feriado => todosFeriados.add(feriado));
-    });
-
-    let diasUteis = 0;
-    for (let d = new Date(inicio); d <= fim; d.setDate(d.getDate() + 1)) {
-        const diaSemana = d.getDay();
-        const dataStr = d.toISOString().split('T')[0];
-        if (diaSemana !== 0 && diaSemana !== 6 && !todosFeriados.has(dataStr)) {
-            diasUteis++;
-        }
-    }
-
-    return diasUteis;
-}
+// Dias úteis/feriados: utilitário compartilhado em core/business-days.js (US4 #35431)
 
 // ===== POPULAR DROPDOWNS DO MODAL =====
 function populateAlocacaoDropdowns() {

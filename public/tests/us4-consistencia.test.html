@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <title>QA US4 — Consistência Dashboard × Busca de Disponíveis (#35436)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: monospace; background: #0f172a; color: #e2e8f0; padding: 24px; }
+    h1 { color: #7c3aed; margin-bottom: 24px; font-size: 1.4rem; }
+    h2 { color: #94a3b8; margin: 20px 0 8px; font-size: 0.85rem; text-transform: uppercase; letter-spacing: 1px; }
+    .suite { background: #1e293b; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+    .test { padding: 6px 10px; border-radius: 4px; margin: 4px 0; font-size: 0.9rem; display: flex; align-items: flex-start; gap: 10px; }
+    .pass { background: #14532d22; border-left: 3px solid #22c55e; }
+    .fail { background: #7f1d1d22; border-left: 3px solid #ef4444; }
+    .icon { font-size: 1rem; flex-shrink: 0; }
+    .msg  { flex: 1; }
+    .detail { font-size: 0.8rem; color: #f87171; margin-top: 2px; }
+    #summary { position: sticky; top: 0; background: #0f172a; padding: 12px 0 16px; display: flex; gap: 24px; font-size: 0.9rem; }
+    .s-pass { color: #22c55e; } .s-fail { color: #ef4444; }
+    #loading { color: #64748b; margin-top: 12px; }
+    #sandbox { display: none; }
+  </style>
+</head>
+<body>
+  <h1>🧪 QA US4 — Dashboard › Profissionais × Buscar Profissionais Disponíveis (task #35436)</h1>
+  <div id="summary"></div>
+  <div id="loading">⏳ Carregando testes...</div>
+  <div id="results"></div>
+  <div id="sandbox"></div>
+
+  <script type="importmap">
+  {
+    "imports": {
+      "/js/config/firebase-config.js":   "/tests/mocks/firebase-config.mock.js",
+      "/js/state/app-state.js":          "/tests/mocks/app-state.mock.js",
+      "/js/core/utils.js":               "/tests/mocks/utils.mock.js",
+      "/js/core/navigation.js":          "/tests/mocks/navigation.mock.js",
+      "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js": "/tests/mocks/firestore.mock.js"
+    }
+  }
+  </script>
+
+  <script type="module">
+    // ── Mini framework ──────────────────────────────────────────────────────
+    const results = [];
+    let currentSuite = 'Geral';
+    function suite(name) { currentSuite = name; }
+    async function test(name, fn) {
+      try { await fn(); results.push({ suite: currentSuite, name, ok: true }); }
+      catch (e) { results.push({ suite: currentSuite, name, ok: false, error: e.message }); }
+    }
+    function assert(c, msg = 'Assertion falhou') { if (!c) throw new Error(msg); }
+    function assertEqual(a, b, msg) {
+      if (a !== b) throw new Error((msg ? msg + ' — ' : '') + `esperado ${JSON.stringify(b)}, recebido ${JSON.stringify(a)}`);
+    }
+    function assertContains(str, sub, msg) {
+      if (!String(str).includes(sub)) throw new Error(msg || `"${sub}" não encontrado em "${String(str).slice(0, 200)}"`);
+    }
+    function makeDOM(html) { const el = document.createElement('div'); el.innerHTML = html; document.body.appendChild(el); return el; }
+    function cleanup(el) { el?.remove(); }
+
+    // ── Relógio simulado (roteiro passo 7) ──────────────────────────────────
+    // Os módulos usam `new Date()` para "hoje"; substituímos o Date global ANTES de importá-los.
+    const RealDate = Date;
+    let _agora = new RealDate(2026, 11, 11, 10, 0, 0); // sex 11/12/2026, 10h local
+    class FakeDate extends RealDate {
+      constructor(...args) { if (args.length === 0) super(_agora.getTime()); else super(...args); }
+      static now() { return _agora.getTime(); }
+    }
+    globalThis.Date = FakeDate;
+    function setHoje(iso) { const [y, m, d] = iso.split('-').map(Number); _agora = new RealDate(y, m - 1, d, 10, 0, 0); }
+
+    // ── Captura de console.warn (roteiro passo 8) ───────────────────────────
+    const warns = [];
+    const realWarn = console.warn;
+    console.warn = (...a) => { warns.push(a.join(' ')); };
+
+    const State = await import('/js/state/app-state.js');
+    const D = await import('/js/modules/dashboard.js');
+    const B = await import('/js/modules/availability-search.js');
+
+    // ════════════════════════════════════════════════════════════════════════
+    // MASSA MÍNIMA DA US4 (hoje = sex 11/12/2026)
+    // ════════════════════════════════════════════════════════════════════════
+    const HOJE = '2026-12-11';
+    const prof = (id, nome, perfil, extra = {}) => ({ id, nome, perfil, ativo: 'Sim', time: 'Soluções', ...extra });
+    const aloc = (id, profissionalId, projetoId, dataInicio, dataFim, percentual) =>
+      ({ id, profissionalId, projetoId, dataInicio, dataFim, percentual });
+
+    const PROJETOS = [
+      { id: 'pr1', nome: 'Projeto Alpha', status: 'Em Andamento' },
+      { id: 'pr2', nome: 'Projeto Beta',  status: 'Em Andamento' },
+      { id: 'pr3', nome: 'Projeto Gama',  status: 'Não Iniciado' },
+      { id: 'pr9', nome: 'Projeto Encerrado', status: 'Concluído' }
+    ];
+    const PROFISSIONAIS = [
+      prof('p1', 'Ana Livre',      'Desenvolvedor'),              // 0% alocada
+      prof('p2', 'Bruno Meio',     'Desenvolvedor'),              // 50% hoje
+      prof('p3', 'Carla Cheia',    'QA'),                         // 100% até 16/12, intervalo, 100% de 21/12
+      prof('p4', 'Diego Sobre',    'Desenvolvedor'),              // 120% (70 + 50)
+      prof('p5', 'Eva Ontem',      'Designer'),                   // alocação terminou ontem
+      prof('p6', 'Fábio FimHoje',  'QA'),                         // 100% terminando hoje
+      prof('p7', 'Gil Concluído',  'Arquiteto'),                  // hoje em diante em projeto Concluído
+      prof('p8', '',               'Desenvolvedor'),              // sem nome
+      prof('p9', 'Iara Inativa',   'PO', { ativo: 'Não' })        // inativa
+    ];
+    const ALOCACOES = [
+      aloc('a2',  'p2', 'pr1', '2026-12-01', '2026-12-31', 50),
+      aloc('a3a', 'p3', 'pr1', '2026-12-01', '2026-12-16', 100),
+      aloc('a3b', 'p3', 'pr2', '2026-12-21', '2027-01-15', 100),
+      aloc('a4a', 'p4', 'pr1', '2026-12-01', '2026-12-31', 70),
+      aloc('a4b', 'p4', 'pr2', '2026-12-01', '2026-12-31', 50),
+      aloc('a5',  'p5', 'pr1', '2026-11-01', '2026-12-10', 100),
+      aloc('a6',  'p6', 'pr2', '2026-12-01', '2026-12-11', 100),
+      aloc('a6b', 'p6', 'pr3', '2026-12-15', '2026-12-18', 100),
+      aloc('a7',  'p7', 'pr9', '2026-12-11', '2026-12-31', 100),
+      aloc('a8',  'p8', 'pr1', '2026-12-01', '2026-12-31', 100),
+      aloc('a9',  'p9', 'pr1', '2026-12-01', '2026-12-31', 100),
+      aloc('aX',  'p2', 'pr2', '11/12/2026', '2026-12-31', 50)   // data inválida → ignorada com aviso
+    ];
+    const ATIVOS_COM_NOME = ['Ana Livre', 'Bruno Meio', 'Carla Cheia', 'Diego Sobre', 'Eva Ontem', 'Fábio FimHoje', 'Gil Concluído'];
+    const DADOS = { profissionais: PROFISSIONAIS, alocacoes: ALOCACOES, projetos: PROJETOS };
+
+    const visao = (hoje = HOJE) => D.calcularVisaoProfissionais({ ...DADOS, hoje });
+    const busca = (de, ate, perfil = '', hoje = HOJE) => B.calcularBuscaDisponibilidade({ ...DADOS, de, ate, perfil, hoje });
+
+    // DOM mínimo das duas telas (mesmos ids do index.html)
+    const HTML_TELAS = `
+      <span data-metric="dash-total-profs"></span>
+      <span data-metric="dash-profs-alocados"></span><span data-metric="dash-profs-desalocados"></span>
+      <span data-metric="dash-horas-alocadas"></span><span data-metric="dash-horas-disponiveis"></span>
+      <span data-metric="dash-percent-alocados"></span><span data-metric="dash-percent-desalocados"></span>
+      <p data-metric="dash-ref-cards"></p>
+      <div id="availability-alert" class="hidden"><span id="availability-alert-text"></span></div>
+      <button id="export-disponiveis-btn"></button>
+      <input id="disp-filter-nome" value="">
+      <select id="disp-filter-perfil"><option value="">Todos os Perfis</option></select>
+      <table><tbody id="profissionais-disponiveis-table"><tr><td>Carregando dados...</td></tr></tbody></table>
+      <input id="availability-filter-start" type="date"><input id="availability-filter-end" type="date">
+      <select id="availability-filter-profile"><option value="">Todos os Perfis</option></select>
+      <button id="search-availability-btn"></button>
+      <div id="availability-results"></div>`;
+
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Passo 1 — Dashboard › Profissionais: cards, referência, alerta, tabela, ⚠️');
+    // ════════════════════════════════════════════════════════════════════════
+    const V = visao();
+
+    await test('Data de referência dos cards = sex 11/12 (hoje é dia útil)', () => {
+      assertEqual(D.formatarReferencia(V.referencia), 'sex 11/12');
+    });
+    await test('Total = 7 (exclui inativo e sem nome)', () => assertEqual(V.cards.total, 7));
+    await test('Pessoas-eq.: 3,5 alocadas + 3,5 disponíveis = 7', () => {
+      assertEqual(V.cards.pessoasAlocadas, 3.5, 'alocadas');
+      assertEqual(V.cards.pessoasDisponiveis, 3.5, 'disponíveis');
+    });
+    await test('Horas: 28 h alocadas + 28 h disponíveis (7 × 8 h)', () => {
+      assertEqual(V.cards.horasAlocadas, 28); assertEqual(V.cards.horasDisponiveis, 28);
+    });
+    await test('%: 50,0% alocado / 50,0% disponível', () => {
+      assertEqual(V.cards.pctAlocado, 50); assertEqual(V.cards.pctDisponivel, 50);
+    });
+    await test('Sobrealocação contada (Diego 120%) e limitada a 100% na capacidade', () => {
+      assertEqual(V.resumo.sobrealocados, 1);
+      const diego = V.resumo.porProfissional.find(x => x.profissional.id === 'p4').capacidade;
+      assertEqual(diego.pctPico, 120); assertEqual(diego.horasAlocadas, 8);
+    });
+    await test('Fábio (100% terminando hoje) conta como alocado hoje', () => {
+      const f = V.resumo.porProfissional.find(x => x.profissional.id === 'p6').capacidade;
+      assertEqual(f.pessoasEqAlocadas, 1);
+    });
+    await test('Eva (alocação terminou ontem) está 100% disponível', () => {
+      const e = V.resumo.porProfissional.find(x => x.profissional.id === 'p5').capacidade;
+      assertEqual(e.pessoasEqDisponiveis, 1);
+    });
+    await test('Gil (projeto Concluído) disponível com aviso ⚠️ só nele', () => {
+      const avisos = V.linhas.filter(l => l.aviso);
+      assertEqual(avisos.length, 1); assertEqual(avisos[0].nome, 'Gil Concluído');
+      assertContains(avisos[0].aviso, 'Projeto Encerrado');
+      assertEqual(V.linhas.find(l => l.id === 'p7').percentualDisponivel, 100);
+    });
+    await test('Alerta usa o mesmo número do card Disponíveis', () => {
+      assertEqual(D.textoAlertaDisponibilidade(V), '3,5 profissional(is)-equivalente(s) disponível(is) para alocação em sex 11/12.');
+    });
+    await test('Tabela: Agora = Ana, Bruno, Eva, Gil · Em breve = Carla, Diego, Fábio', () => {
+      assertEqual(V.linhas.filter(l => l.isAvailableNow).map(l => l.nome).join('|'), 'Ana Livre|Bruno Meio|Eva Ontem|Gil Concluído');
+      assertEqual(V.linhas.filter(l => !l.isAvailableNow).map(l => l.nome).join('|'), 'Carla Cheia|Diego Sobre|Fábio FimHoje');
+    });
+    await test('Próxima disponibilidade: Carla 17/12 até 18/12; Fábio 14/12; Diego 04/01/2027 (01/01 feriado)', () => {
+      const c = V.linhas.find(l => l.id === 'p3'), f = V.linhas.find(l => l.id === 'p6'), d = V.linhas.find(l => l.id === 'p4');
+      assertEqual(c.disponivelDe, '17/12/2026'); assertEqual(c.disponivelAte, '18/12/2026');
+      assertEqual(f.disponivelDe, '14/12/2026'); assertEqual(f.disponivelAte, '14/12/2026');
+      assertEqual(d.disponivelDe, '04/01/2027'); assertEqual(d.percentualAtual, 120);
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Passo 2 — Nenhum profissional com % disponível do card fica fora da tabela (bug US3)');
+    // ════════════════════════════════════════════════════════════════════════
+    await test('Todo profissional com pessoas-eq. disponíveis > 0 está em "Disponíveis Agora"', () => {
+      const comDisp = V.resumo.porProfissional.filter(x => x.capacidade.pessoasEqDisponiveis > 0).map(x => x.profissional.id).sort();
+      const agora = V.linhas.filter(l => l.isAvailableNow).map(l => l.id).sort();
+      assertEqual(agora.join(','), comDisp.join(','));
+    });
+    await test('Soma dos % disponíveis da tabela (Agora) = card Disponíveis × 100', () => {
+      const soma = V.linhas.filter(l => l.isAvailableNow).reduce((s, l) => s + l.percentualDisponivel, 0);
+      assertEqual(soma / 100, V.cards.pessoasDisponiveis);
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Passos 3 e 4 — Busca De = Até = referência, todos os perfis; comparação 1 a 1');
+    // ════════════════════════════════════════════════════════════════════════
+    const R = busca(HOJE, HOJE);
+    await test('Busca válida com 1 dia útil', () => { assert(R.valido, R.mensagem); assertEqual(R.cards.diasUteis, 1); });
+    await test('Cards de capacidade da Busca idênticos aos do Dashboard', () => {
+      for (const k of ['total', 'pessoasAlocadas', 'pessoasDisponiveis', 'horasAlocadas', 'horasDisponiveis', 'pctAlocado', 'pctDisponivel'])
+        assertEqual(R.cards[k], V.cards[k], k);
+    });
+    await test('Faixas da Busca: 100% = 3 (Ana, Eva, Gil) · parcial = 1 (Bruno) · 0% = 3', () => {
+      assertEqual(R.cards.totalmente100, 3); assertEqual(R.cards.parcialmente, 1); assertEqual(R.cards.totalmente0, 3);
+    });
+    await test('Mesmo conjunto de profissionais nas duas telas (sem inativo / sem nome)', () => {
+      const nb = R.linhas.map(l => l.prof.nome).sort().join('|');
+      const nd = V.linhas.map(l => l.nome).sort().join('|');
+      assertEqual(nb, [...ATIVOS_COM_NOME].sort().join('|')); assertEqual(nd, nb);
+    });
+    await test('Profissional a profissional: % disponível e % alocado batem', () => {
+      for (const l of R.linhas) {
+        const d = V.linhas.find(x => x.id === l.prof.id);
+        const dispDash = d.isAvailableNow ? d.percentualDisponivel : 0;
+        assertEqual(l.disponibilidade, dispDash, `${l.prof.nome} % disponível`);
+        assertEqual(l.percentualAlocado, d.percentualAtual, `${l.prof.nome} % alocado`);
+      }
+    });
+    await test('Profissional a profissional: próxima disponibilidade da Busca = "Disponível de" do Dashboard', () => {
+      for (const l of R.linhas) {
+        const d = V.linhas.find(x => x.id === l.prof.id);
+        const dt = l.proximaData;
+        const txt = `${String(dt.getDate()).padStart(2, '0')}/${String(dt.getMonth() + 1).padStart(2, '0')}/${dt.getFullYear()}`;
+        assertEqual(txt, d.disponivelDe, l.prof.nome);
+      }
+    });
+    await test('Avisos ⚠️ iguais nas duas telas (só Gil)', () => {
+      const ab = R.linhas.filter(l => l.avisoConcluido).map(l => l.prof.id).join(',');
+      const ad = V.linhas.filter(l => l.aviso).map(l => l.id).join(',');
+      assertEqual(ab, 'p7'); assertEqual(ad, ab);
+      assertEqual(R.linhas.find(l => l.prof.id === 'p7').avisoConcluido, V.linhas.find(l => l.id === 'p7').aviso);
+    });
+    await test('Sobrealocado sinalizado na Busca (Diego 120% ⚠️ Sobre-alocado)', () => {
+      const d = R.linhas.find(l => l.prof.id === 'p4');
+      assert(d.sobrealocado); assertContains(B.renderLinhaDisponibilidade(d), 'Sobre-alocado');
+    });
+
+    for (const perfil of ['Desenvolvedor', 'QA', 'Designer', 'Arquiteto']) {
+      await test(`Filtro de perfil "${perfil}": mesmos profissionais e % nas duas telas`, () => {
+        const rb = busca(HOJE, HOJE, perfil);
+        const ld = D.filtrarLinhas(V.linhas, '', perfil);
+        assertEqual(rb.linhas.map(l => l.prof.id).sort().join(','), ld.map(l => l.id).sort().join(','));
+        for (const l of rb.linhas) {
+          const d = ld.find(x => x.id === l.prof.id);
+          assertEqual(l.disponibilidade, d.isAvailableNow ? d.percentualDisponivel : 0, l.prof.nome);
+        }
+        const somaDisp = rb.linhas.reduce((s, l) => s + l.disponibilidade, 0) / 100;
+        assertEqual(rb.cards.pessoasDisponiveis, somaDisp, 'card da Busca = soma da tabela');
+      });
+    }
+    await test('Filtro sem resultado (perfil "PO", só inativa): Busca vazia e Dashboard com mensagem de filtro', () => {
+      const rb = busca(HOJE, HOJE, 'PO');
+      assert(rb.valido); assertEqual(rb.linhas.length, 0); assertEqual(rb.cards.total, 0);
+      assertEqual(D.filtrarLinhas(V.linhas, '', 'PO').length, 0);
+      const el = makeDOM(HTML_TELAS);
+      try {
+        State.setMockData(DADOS); D.updateDashboard(); D.setupDashboardEventListeners?.();
+        const sel = document.getElementById('disp-filter-perfil');
+        // O select do Dashboard só lista perfis de profissionais ativos: "PO" (só inativa) não é oferecido
+        assert(![...sel.options].some(o => o.value === 'PO'), 'Dashboard não deveria oferecer perfil só de inativos');
+        const nome = document.getElementById('disp-filter-nome');
+        nome.value = 'zzz-inexistente'; nome.dispatchEvent(new Event('input'));
+        assertContains(document.getElementById('profissionais-disponiveis-table').textContent, D.MSG_FILTRO_SEM_RESULTADO);
+        document.getElementById('availability-filter-start').value = HOJE;
+        document.getElementById('availability-filter-end').value = HOJE;
+        const ps = document.getElementById('availability-filter-profile');
+        ps.innerHTML += '<option value="PO">PO</option>'; ps.value = 'PO';
+        B.handleBuscaDisponibilidade();
+        assertContains(document.getElementById('availability-results').textContent, 'Nenhum profissional encontrado');
+      } finally { cleanup(el); }
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Passo 5 — Busca com De anterior a hoje é bloqueada');
+    // ════════════════════════════════════════════════════════════════════════
+    await test('De = 10/12 (ontem) → inválida com mensagem', () => {
+      const r = busca('2026-12-10', '2026-12-18');
+      assert(!r.valido); assertEqual(r.mensagem, 'A data De não pode ser anterior a hoje. Informe uma data a partir de hoje.');
+    });
+    await test('Handler não renderiza resultado quando De < hoje', () => {
+      const el = makeDOM(HTML_TELAS);
+      try {
+        State.setMockData(DADOS);
+        document.getElementById('availability-filter-start').value = '2026-12-10';
+        document.getElementById('availability-filter-end').value = '2026-12-18';
+        B.handleBuscaDisponibilidade();
+        assertEqual(document.getElementById('availability-results').innerHTML, '');
+      } finally { cleanup(el); }
+    });
+    await test('Até < De → inválida', () => assert(!busca('2026-12-18', '2026-12-15').valido));
+
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Passo 6 — Capacidade numa janela com fim de semana e feriado (21–28/12, Natal sex 25/12)');
+    // ════════════════════════════════════════════════════════════════════════
+    const RJ = busca('2026-12-21', '2026-12-28');
+    await test('5 dias úteis (21,22,23,24,28) → 40 h por pessoa, 280 h previstas', () => {
+      assert(RJ.valido, RJ.mensagem); assertEqual(RJ.cards.diasUteis, 5);
+      assertEqual(RJ.cards.horasAlocadas + RJ.cards.horasDisponiveis, 280);
+    });
+    await test('Horas alocadas = 100 h (Bruno 20 + Carla 40 + Diego 40 limitado; Gil ignorado)', () => {
+      assertEqual(RJ.cards.horasAlocadas, 100); assertEqual(RJ.cards.horasDisponiveis, 180);
+    });
+    await test('Gil mantém ⚠️ na janela futura; Diego segue sobre-alocado', () => {
+      assert(RJ.linhas.find(l => l.prof.id === 'p7').avisoConcluido);
+      assertEqual(RJ.linhas.find(l => l.prof.id === 'p4').percentualAlocado, 120);
+    });
+    await test('Janela só com fim de semana (26–27/12) → mensagem "sem dias úteis"', () => {
+      const r = busca('2026-12-26', '2026-12-27');
+      assert(!r.valido); assertEqual(r.mensagem, 'O período informado não possui dias úteis.');
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Passo 7 — Data do sistema em sábado / feriado: cards usam o próximo dia útil');
+    // ════════════════════════════════════════════════════════════════════════
+    await test('Hoje = sáb 12/12 → referência seg 14/12; Busca 14/12 bate com os cards', () => {
+      const vs = visao('2026-12-12');
+      assertEqual(D.formatarReferencia(vs.referencia), 'seg 14/12');
+      const rs = busca('2026-12-14', '2026-12-14', '', '2026-12-12');
+      for (const k of ['total', 'pessoasAlocadas', 'pessoasDisponiveis', 'horasAlocadas', 'horasDisponiveis', 'pctAlocado'])
+        assertEqual(rs.cards[k], vs.cards[k], k);
+      // Fábio terminou sex 11/12 → disponível na segunda
+      assertEqual(vs.resumo.porProfissional.find(x => x.profissional.id === 'p6').capacidade.pessoasEqDisponiveis, 1);
+    });
+    await test('Hoje = Natal sex 25/12 → referência seg 28/12', () => {
+      assertEqual(D.formatarReferencia(visao('2026-12-25').referencia), 'seg 28/12');
+    });
+    await test('DOM com relógio no sábado: rótulo "Referência: seg 14/12" nos cards', () => {
+      const el = makeDOM(HTML_TELAS);
+      try {
+        setHoje('2026-12-12'); State.setMockData(DADOS); D.updateDashboard();
+        assertEqual(document.querySelector('[data-metric="dash-ref-cards"]').textContent, 'Referência: seg 14/12');
+      } finally { setHoje(HOJE); cleanup(el); }
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Passo 8 — Registros inconsistentes: avisos no console e telas não travam');
+    // ════════════════════════════════════════════════════════════════════════
+    await test('console.warn para profissional sem nome e alocação com data inválida', () => {
+      warns.length = 0;
+      visao(); busca(HOJE, HOJE);
+      assert(warns.some(w => w.includes('sem nome') && w.includes('p8')), 'aviso sem nome ausente');
+      assert(warns.some(w => w.includes('yyyy-MM-dd') && w.includes('aX')), 'aviso data inválida ausente');
+    });
+    await test('Dashboard renderizado: tabela sai de "Carregando dados..." e cards preenchidos', () => {
+      const el = makeDOM(HTML_TELAS);
+      try {
+        State.setMockData(DADOS); D.updateDashboard();
+        const tb = document.getElementById('profissionais-disponiveis-table');
+        assert(!tb.textContent.includes('Carregando dados'), 'tabela presa em Carregando');
+        assertEqual(tb.querySelectorAll('[data-col="nome"]').length, 7);
+        assertEqual(tb.querySelectorAll('[data-aviso="concluido"]').length, 1);
+        assertEqual(document.querySelector('[data-metric="dash-profs-desalocados"]').textContent, '3,5');
+        assertEqual(document.querySelector('[data-metric="dash-horas-alocadas"]').textContent, '28,0');
+        assert(!document.getElementById('availability-alert').classList.contains('hidden'), 'alerta oculto');
+      } finally { cleanup(el); }
+    });
+    await test('Busca renderizada: cards e ⚠️ na tela iguais ao Dashboard', () => {
+      const el = makeDOM(HTML_TELAS);
+      try {
+        State.setMockData(DADOS);
+        document.getElementById('availability-filter-start').value = HOJE;
+        document.getElementById('availability-filter-end').value = HOJE;
+        B.handleBuscaDisponibilidade();
+        assertEqual(document.getElementById('busca-pessoas-disponiveis').textContent, '3,5');
+        assertEqual(document.getElementById('busca-horas-alocadas').textContent, '28,0');
+        assertEqual(document.getElementById('busca-pct-alocado').textContent, '50,0');
+        const tb = document.getElementById('availability-table-body');
+        assertEqual(tb.querySelectorAll('tr').length, 4, 'filtro padrão "Disponíveis"');
+        assertEqual(tb.querySelectorAll('[data-aviso-concluido]').length, 1);
+        document.querySelector('.availability-filter-btn[data-filtro="todos"]').click();
+        assertEqual(document.getElementById('availability-table-body').querySelectorAll('tr').length, 7);
+      } finally { cleanup(el); }
+    });
+    await test('Sem dados nenhuma tela quebra (estado vazio)', () => {
+      const el = makeDOM(HTML_TELAS);
+      try {
+        State.setMockData({}); D.updateDashboard();
+        assertContains(document.getElementById('profissionais-disponiveis-table').textContent, D.MSG_SEM_DISPONIVEIS);
+        assert(B.calcularBuscaDisponibilidade({ de: HOJE, ate: HOJE, hoje: HOJE }).valido);
+      } finally { cleanup(el); }
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Passo 9 — Exportação Excel do Dashboard');
+    // ════════════════════════════════════════════════════════════════════════
+    await test('Botão exportar gera planilha com as mesmas linhas/colunas da tabela', () => {
+      const el = makeDOM(HTML_TELAS);
+      const cap = {};
+      window.XLSX = {
+        utils: {
+          aoa_to_sheet: (aoa) => { cap.aoa = aoa; return {}; },
+          book_new: () => ({}),
+          book_append_sheet: (wb, ws, nome) => { cap.aba = nome; }
+        },
+        writeFile: (wb, nome) => { cap.arquivo = nome; }
+      };
+      try {
+        State.setMockData(DADOS); D.updateDashboard(); D.setupDashboardEventListeners?.();
+        document.getElementById('export-disponiveis-btn').click();
+        assert(cap.aoa, 'XLSX.utils.aoa_to_sheet não chamado');
+        assertEqual(cap.aoa[0].length, 9); assertEqual(cap.aoa.length, 1 + 7);
+        assertEqual(cap.arquivo, 'profissionais_disponiveis_2026-12-11.xlsx');
+        const gil = cap.aoa.find(r => r[0] === 'Gil Concluído');
+        assertEqual(gil[5], '100%');
+        const nomesTabela = [...document.querySelectorAll('#profissionais-disponiveis-table [data-col="nome"]')].map(e => e.textContent);
+        assertEqual(cap.aoa.slice(1).map(r => r[0]).join('|'), nomesTabela.join('|'));
+      } finally { cleanup(el); delete window.XLSX; }
+    });
+    await test('Exportação respeita o filtro de perfil aplicado', () => {
+      const el = makeDOM(HTML_TELAS);
+      const cap = {};
+      window.XLSX = { utils: { aoa_to_sheet: (a) => { cap.aoa = a; return {}; }, book_new: () => ({}), book_append_sheet() {} }, writeFile() {} };
+      try {
+        State.setMockData(DADOS); D.updateDashboard(); D.setupDashboardEventListeners?.();
+        const sel = document.getElementById('disp-filter-perfil');
+        sel.value = 'QA'; sel.dispatchEvent(new Event('change'));
+        document.getElementById('export-disponiveis-btn').click();
+        assertEqual(cap.aoa.slice(1).map(r => r[0]).sort().join('|'), 'Carla Cheia|Fábio FimHoje');
+      } finally { cleanup(el); delete window.XLSX; }
+    });
+
+    // ── Render ──────────────────────────────────────────────────────────────
+    console.warn = realWarn;
+    globalThis.Date = RealDate;
+    document.getElementById('loading').remove();
+    const pass = results.filter(r => r.ok).length, fail = results.length - pass;
+    document.getElementById('summary').innerHTML =
+      `<span class="s-pass">✅ ${pass} passaram</span><span class="s-fail">❌ ${fail} falharam</span><span>Total: ${results.length}</span>`;
+    const bySuite = {};
+    for (const r of results) (bySuite[r.suite] ||= []).push(r);
+    document.getElementById('results').innerHTML = Object.entries(bySuite).map(([s, rs]) => `
+      <h2>${s}</h2><div class="suite">${rs.map(r => `
+        <div class="test ${r.ok ? 'pass' : 'fail'}"><span class="icon">${r.ok ? '✅' : '❌'}</span>
+          <div class="msg">${r.name}${r.ok ? '' : `<div class="detail">${r.error}</div>`}</div></div>`).join('')}
+      </div>`).join('');
+    document.title = `US4 QA — ${pass}/${results.length}`;
+    window.__QA_RESULTS__ = results;
+  </script>
+</body>
+</html>

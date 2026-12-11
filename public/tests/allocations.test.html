@@ -387,6 +387,42 @@
     });
 
     // ════════════════════════════════════════════════════════════════════════
+    // SUITE — Horas estimadas (regressão: dias úteis via core/business-days.js)
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Horas estimadas (dias úteis compartilhados)');
+
+    async function horasEstimadas(inicio, fim, percentual) {
+      const el = makeDOM(`
+        <input id="alocacao-inicio" type="date">
+        <input id="alocacao-fim" type="date">
+        <input id="alocacao-percentual" type="number">
+        <input id="horas-estimadas-profissional">
+      `);
+      try {
+        Alloc.initializeAllocationsModule();
+        document.getElementById('alocacao-inicio').value = inicio;
+        document.getElementById('alocacao-fim').value = fim;
+        document.getElementById('alocacao-percentual').value = percentual;
+        document.getElementById('alocacao-percentual').dispatchEvent(new Event('input'));
+        return document.getElementById('horas-estimadas-profissional').value;
+      } finally {
+        cleanup(el);
+      }
+    }
+
+    await test('janeiro/2025 a 50% → 22 dias úteis × 4h = 88h', async () => {
+      assertEqual(await horasEstimadas('2025-01-01', '2025-01-31', 50), '88');
+    });
+
+    await test('semana de Carnaval 2025 (03–07/03) a 100% → 4 dias úteis = 32h', async () => {
+      assertEqual(await horasEstimadas('2025-03-03', '2025-03-07', 100), '32');
+    });
+
+    await test('percentual zerado limpa as horas estimadas', async () => {
+      assertEqual(await horasEstimadas('2025-03-03', '2025-03-07', 0), '');
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
     // Render final
     // ════════════════════════════════════════════════════════════════════════
     document.getElementById('loading').remove();

@@ -166,14 +166,16 @@
                                     
                                     <div class="bg-white p-6 rounded-lg shadow border-l-4 border-green-500">
                                         <h3 class="text-sm font-medium text-gray-500 mb-2">Alocados</h3>
-                                        <p data-metric="dash-profs-alocados" class="text-3xl font-bold text-green-600">0</p>
-                                        <p class="text-xs text-gray-500 mt-1"><span data-metric="dash-percent-alocados">0</span>% da capacidade</p>
+                                        <p data-metric="dash-profs-alocados" class="text-3xl font-bold text-green-600" title="Pessoas-equivalentes alocadas (ex.: 50% = 0,5)">0</p>
+                                        <p class="text-xs text-gray-500 mt-1"><span data-metric="dash-horas-alocadas">0</span>h · <span data-metric="dash-percent-alocados">0</span>% da capacidade</p>
+                                        <p data-metric="dash-ref-cards" class="text-xs text-gray-400 mt-1"></p>
                                     </div>
-                                    
+
                                     <div class="bg-white p-6 rounded-lg shadow border-l-4 border-orange-500 cursor-pointer hover:shadow-md transition">
-                                        <h3 class="text-sm font-medium text-gray-500 mb-2">Desalocados</h3>
-                                        <p data-metric="dash-profs-desalocados" class="text-3xl font-bold text-orange-600">0</p>
-                                        <p class="text-xs text-gray-500 mt-1"><span data-metric="dash-percent-desalocados">0</span>% disponível</p>
+                                        <h3 class="text-sm font-medium text-gray-500 mb-2">Disponíveis</h3>
+                                        <p data-metric="dash-profs-desalocados" class="text-3xl font-bold text-orange-600" title="Pessoas-equivalentes disponíveis (ex.: 50% livre = 0,5)">0</p>
+                                        <p class="text-xs text-gray-500 mt-1"><span data-metric="dash-horas-disponiveis">0</span>h · <span data-metric="dash-percent-desalocados">0</span>% da capacidade</p>
+                                        <p data-metric="dash-ref-cards" class="text-xs text-gray-400 mt-1"></p>
                                     </div>
                                 </div>
 
@@ -188,7 +190,7 @@
                                         <div class="ml-3">
                                             <p class="text-sm text-yellow-700">
                                                 <strong>⚠️ Atenção:</strong> <span id="availability-alert-text"></span><br>
-                                                <span class="text-xs">Visão dos próximos 60 dias.</span>
+                                                <span class="text-xs">Mesmo valor do card Disponíveis. A tabela abaixo mostra a visão dos próximos 60 dias.</span>
                                             </p>
                                         </div>
                                     </div>

@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <title>Testes — availability.js</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: monospace; background: #0f172a; color: #e2e8f0; padding: 24px; }
+    h1 { color: #7c3aed; margin-bottom: 24px; font-size: 1.4rem; }
+    h2 { color: #94a3b8; margin: 20px 0 8px; font-size: 0.85rem; text-transform: uppercase; letter-spacing: 1px; }
+    .suite { background: #1e293b; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+    .test { padding: 6px 10px; border-radius: 4px; margin: 4px 0; font-size: 0.9rem; display: flex; align-items: flex-start; gap: 10px; }
+    .pass { background: #14532d22; border-left: 3px solid #22c55e; }
+    .fail { background: #7f1d1d22; border-left: 3px solid #ef4444; }
+    .icon { font-size: 1rem; flex-shrink: 0; }
+    .msg  { flex: 1; }
+    .detail { font-size: 0.8rem; color: #f87171; margin-top: 2px; }
+    #summary { position: sticky; top: 0; background: #0f172a; padding: 12px 0 16px; display: flex; gap: 24px; font-size: 0.9rem; }
+    .s-pass { color: #22c55e; } .s-fail { color: #ef4444; }
+    #loading { color: #64748b; margin-top: 12px; }
+  </style>
+</head>
+<body>
+  <h1>🧪 Testes — modules/availability.js + core/business-days.js</h1>
+  <div id="summary"></div>
+  <div id="loading">⏳ Carregando testes...</div>
+  <div id="results"></div>
+
+  <!--
+    availability.js e business-days.js são funções puras (sem Firestore/DOM/state):
+    não há dependência a mockar. O import map é mantido pelo padrão do harness.
+  -->
+  <script type="importmap">
+  {
+    "imports": {
+      "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js": "/tests/mocks/firestore.mock.js"
+    }
+  }
+  </script>
+
+  <script type="module">
+    // ── Mini framework ──────────────────────────────────────────────────────
+    const results = [];
+    let currentSuite = 'Geral';
+
+    function suite(name) { currentSuite = name; }
+
+    async function test(name, fn) {
+      try {
+        await fn();
+        results.push({ suite: currentSuite, name, ok: true });
+      } catch (e) {
+        results.push({ suite: currentSuite, name, ok: false, error: e.message });
+      }
+    }
+
+    function assert(condition, msg = 'Assertion falhou') {
+      if (!condition) throw new Error(msg);
+    }
+
+    function assertEqual(a, b, msg) {
+      if (a !== b) throw new Error(msg || `Esperado ${JSON.stringify(b)}, recebido ${JSON.stringify(a)}`);
+    }
+
+    function assertContains(str, sub, msg) {
+      if (!String(str).includes(sub)) throw new Error(msg || `"${sub}" não encontrado em resultado`);
+    }
+
+    // ── Módulos sob teste ───────────────────────────────────────────────────
+    import * as Av from '/js/modules/availability.js';
+    import * as BD from '/js/core/business-days.js';
+
+    // ── Helpers ─────────────────────────────────────────────────────────────
+    const iso = d => (d ? BD.toISODateLocal(d) : null);
+    const near = (a, b) => Math.abs(a - b) < 1e-9;
+    function assertNear(a, b, msg) {
+      if (!near(a, b)) throw new Error(msg || `Esperado ≈${b}, recebido ${a}`);
+    }
+
+    // Hoje fixo: sexta-feira, 11/12/2026 (dia útil)
+    const HOJE = '2026-12-11';
+
+    const prof = (id, nome, extra = {}) => ({ id, nome, perfil: 'Dev', ativo: 'Sim', ...extra });
+    const aloc = (id, profissionalId, projetoId, dataInicio, dataFim, percentual) =>
+      ({ id, profissionalId, projetoId, dataInicio, dataFim, percentual });
+    const PROJ = [
+      { id: 'pr1', nome: 'Projeto Alpha', status: 'Em Andamento' },
+      { id: 'pr2', nome: 'Projeto Beta',  status: 'Em Andamento' },
+      { id: 'pr9', nome: 'Projeto Antigo', status: 'Concluído' }
+    ];
+
+    // Captura console.warn sem poluir o console
+    function captureWarn(fn) {
+      const original = console.warn;
+      const msgs = [];
+      console.warn = (...args) => msgs.push(args.join(' '));
+      try { return { value: fn(), msgs }; } finally { console.warn = original; }
+    }
+
+    function preparar(profissionais, alocacoes, hoje = HOJE) {
+      return captureWarn(() => Av.prepararDados({ profissionais, alocacoes, projetos: PROJ, hoje })).value;
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    // SUITE — business-days (utilitário compartilhado, regressão de allocations.js)
+    // ════════════════════════════════════════════════════════════════════════
+    suite('core/business-days.js');
+
+    await test('janeiro/2025 tem 22 dias úteis (Confraternização em 01/01)', () => {
+      assertEqual(BD.calcularDiasUteis('2025-01-01', '2025-01-31'), 22);
+    });
+
+    await test('feriados móveis de 2026: Carnaval 17/02, Sexta Santa 03/04, Corpus Christi 04/06', () => {
+      const f = BD.getFeriadosNacionais(2026);
+      ['2026-02-17', '2026-04-03', '2026-06-04'].forEach(d => assert(f.includes(d), `${d} deveria ser feriado`));
+    });
+
+    await test('semana com Carnaval (03–07/03/2025) tem 4 dias úteis', () => {
+      assertEqual(BD.calcularDiasUteis('2025-03-03', '2025-03-07'), 4);
+    });
+
+    await test('período invertido ou inválido retorna 0 (sem exceção)', () => {
+      assertEqual(BD.calcularDiasUteis('2025-03-07', '2025-03-03'), 0);
+      assertEqual(BD.calcularDiasUteis('07/03/2025', '2025-03-10'), 0);
+    });
+
+    await test('parseISODateLocal rejeita data inexistente e aceita data válida às 00:00 local', () => {
+      assertEqual(BD.parseISODateLocal('2026-02-30'), null);
+      const d = BD.parseISODateLocal('2026-12-11');
+      assertEqual(d.getHours(), 0);
+      assertEqual(BD.toISODateLocal(d), '2026-12-11');
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
+    // Cenário 2 — Somente de hoje em diante (D1)
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Cenário 2 — Somente de hoje em diante (D1)');
+
+    await test('alocação encerrada ontem não conta: profissional 100% disponível', () => {
+      const { profissionais } = preparar([prof('p1', 'Ana')], [aloc('a1', 'p1', 'pr1', '2026-11-01', '2026-12-10', 100)]);
+      const cap = Av.capacidade(profissionais[0], Av.janelaCards(HOJE));
+      assertEqual(cap.horasAlocadas, 0);
+      assertEqual(cap.horasDisponiveis, 8);
+      assertEqual(cap.pessoasEqDisponiveis, 1);
+      assertEqual(cap.pctAlocado, 0);
+      assertEqual(profissionais[0].alocacoes.length, 0, 'Alocação passada é descartada na preparação');
+    });
+
+    await test('janela da Busca começa em max(De, hoje)', () => {
+      const j = Av.criarJanela('2026-12-01', '2026-12-18', HOJE);
+      assertEqual(iso(j.inicio), HOJE);
+      assertEqual(iso(j.fim), '2026-12-18');
+      assertEqual(j.vazia, false);
+    });
+
+    await test('janela totalmente no passado é vazia (0 dias, 0 horas)', () => {
+      const j = Av.criarJanela('2026-11-01', '2026-11-30', HOJE);
+      assertEqual(j.vazia, true);
+      const { profissionais } = preparar([prof('p1', 'Ana')], []);
+      assertEqual(Av.capacidade(profissionais[0], j).horasPrevistas, 0);
+    });
+
+    await test('Busca não aceita De anterior a hoje (mensagem)', () => {
+      const r = Av.validarPeriodoBusca('2026-12-10', '2026-12-18', HOJE);
+      assertEqual(r.valido, false);
+      assertContains(r.mensagem, 'anterior a hoje');
+      assertEqual(Av.validarPeriodoBusca(HOJE, '2026-12-18', HOJE).valido, true);
+      assertEqual(Av.validarPeriodoBusca('2026-12-18', '2026-12-14', HOJE).valido, false);
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
+    // Cenário 3 — Alocação parcial proporcional (D2/D3)
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Cenário 3 — Alocação parcial proporcional (D2/D3)');
+
+    await test('A 100%, B 50%, C 0%, D 0% → Alocados 1,5 (12h; 37,5%) e Disponíveis 2,5 (20h; 62,5%)', () => {
+      const { profissionais } = preparar(
+        [prof('p1', 'A'), prof('p2', 'B'), prof('p3', 'C'), prof('p4', 'D')],
+        [aloc('a1', 'p1', 'pr1', '2026-12-01', '2026-12-31', 100),
+         aloc('a2', 'p2', 'pr1', '2026-12-01', '2026-12-31', 50)]
+      );
+      const r = Av.resumoEquipe(profissionais, Av.janelaCards(HOJE));
+      assertEqual(r.totalProfissionais, 4);
+      assertNear(r.pessoasEqAlocadas, 1.5);
+      assertNear(r.horasAlocadas, 12);
+      assertNear(r.pctAlocado, 37.5);
+      assertNear(r.pessoasEqDisponiveis, 2.5);
+      assertNear(r.horasDisponiveis, 20);
+      assertNear(r.pctDisponivel, 62.5);
+      assertNear(r.pessoasEqAlocadas + r.pessoasEqDisponiveis, r.totalProfissionais, 'Alocados + Disponíveis = Total');
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
+    // Cenário 4 — Sobrealocação (D4) + exemplo numérico da US4
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Cenário 4 — Sobrealocação (D4) e exemplo numérico');
+
+    await test('120% no mesmo dia: exibe 120% (sem limite) e conta 8h alocadas / 0h disponíveis', () => {
+      const { profissionais } = preparar([prof('p1', 'Ana')],
+        [aloc('a1', 'p1', 'pr1', '2026-12-01', '2026-12-31', 70),
+         aloc('a2', 'p1', 'pr2', '2026-12-11', '2026-12-11', 50)]);
+      const janela = Av.janelaCards(HOJE);
+      const dias = Av.alocacaoPorDiaUtil(profissionais[0], janela);
+      assertEqual(dias.length, 1);
+      assertEqual(dias[0].data, HOJE);
+      assertEqual(dias[0].percentual, 120);
+      const cap = Av.capacidade(profissionais[0], janela);
+      assertEqual(cap.horasAlocadas, 8);
+      assertEqual(cap.horasDisponiveis, 0);
+      assertEqual(cap.pctAlocado, 100);
+      assertEqual(cap.pctPico, 120);
+      assertEqual(cap.sobrealocado, true);
+    });
+
+    await test('exemplo US4 (A 100%, B 50%, C 0%, D 120%): 20h (62,5%) = 2,5 alocadas e 12h (37,5%) = 1,5 disponíveis', () => {
+      const { profissionais } = preparar(
+        [prof('p1', 'A'), prof('p2', 'B'), prof('p3', 'C'), prof('p4', 'D')],
+        [aloc('a1', 'p1', 'pr1', HOJE, HOJE, 100),
+         aloc('a2', 'p2', 'pr1', HOJE, HOJE, 50),
+         aloc('a3', 'p4', 'pr1', HOJE, HOJE, 80),
+         aloc('a4', 'p4', 'pr2', HOJE, HOJE, 40)]
+      );
+      const r = Av.resumoEquipe(profissionais, Av.janelaCards(HOJE));
+      assertNear(r.horasPrevistas, 32);
+      assertNear(r.horasAlocadas, 20);
+      assertNear(r.pctAlocado, 62.5);
+      assertNear(r.pessoasEqAlocadas, 2.5);
+      assertNear(r.horasDisponiveis, 12);
+      assertNear(r.pctDisponivel, 37.5);
+      assertNear(r.pessoasEqDisponiveis, 1.5);
+      assertEqual(r.sobrealocados, 1);
+      const d = r.porProfissional.find(x => x.profissional.id === 'p4').capacidade;
+      assertEqual(d.horasAlocadas, 8);
+      assertEqual(d.horasDisponiveis, 0);
+      assertEqual(d.pctPico, 120);
+    });
+
+    await test('dia de exatamente 100% não é sobrealocação', () => {
+      const { profissionais } = preparar([prof('p1', 'Ana')],
+        [aloc('a1', 'p1', 'pr1', HOJE, HOJE, 60), aloc('a2', 'p1', 'pr2', HOJE, HOJE, 40)]);
+      const cap = Av.capacidade(profissionais[0], Av.janelaCards(HOJE));
+      assertEqual(cap.sobrealocado, false);
+      assertEqual(cap.horasDisponiveis, 0);
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
+    // Cenário 5 — Somente dias úteis (D7)
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Cenário 5 — Somente dias úteis (D7)');
+
+    await test('segunda a domingo com feriado na quarta (19–25/04/2027, Tiradentes) → 32h previstas', () => {
+      const { profissionais } = preparar([prof('p1', 'Ana')], []);
+      const janela = Av.criarJanela('2027-04-19', '2027-04-25', HOJE);
+      const cap = Av.capacidade(profissionais[0], janela);
+      assertEqual(cap.diasUteis, 4);
+      assertEqual(cap.horasPrevistas, 32);
+      assertEqual(cap.horasDisponiveis, 32);
+    });
+
+    await test('alocação só no fim de semana/feriado não consome capacidade', () => {
+      const { profissionais } = preparar([prof('p1', 'Ana')],
+        [aloc('a1', 'p1', 'pr1', '2027-04-24', '2027-04-25', 100),
+         aloc('a2', 'p1', 'pr1', '2027-04-21', '2027-04-21', 100)]);
+      const cap = Av.capacidade(profissionais[0], Av.criarJanela('2027-04-19', '2027-04-25', HOJE));
+      assertEqual(cap.horasAlocadas, 0);
+      assertEqual(cap.horasDisponiveis, 32);
+    });
+
+    await test('parcial em janela de vários dias: 50% em 2 de 4 dias úteis → 8h alocadas (25%)', () => {
+      const { profissionais } = preparar([prof('p1', 'Ana')], [aloc('a1', 'p1', 'pr1', '2027-04-19', '2027-04-20', 50)]);
+      const cap = Av.capacidade(profissionais[0], Av.criarJanela('2027-04-19', '2027-04-25', HOJE));
+      assertEqual(cap.horasAlocadas, 8);
+      assertNear(cap.pctAlocado, 25);
+      assertNear(cap.pessoasEqAlocadas, 0.25);
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
+    // Cenário 6 — Próxima disponibilidade com intervalo (D5/D6)
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Cenário 6 — Próxima disponibilidade e Disponível até (D5/D6)');
+
+    const profIntervalo = () => preparar([prof('p1', 'Ana')],
+      [aloc('a1', 'p1', 'pr1', '2026-12-01', '2027-01-10', 100),
+       aloc('a2', 'p1', 'pr2', '2027-01-20', '2027-03-31', 100)]).profissionais[0];
+
+    await test('100% até 10/01 → disponível a partir do 1º dia útil após 10/01 (seg 11/01/2027)', () => {
+      assertEqual(iso(Av.proximaDisponibilidade(profIntervalo(), HOJE)), '2027-01-11');
+    });
+
+    await test('outra alocação de 100% a partir de 20/01 → disponível até o último dia útil antes (ter 19/01/2027)', () => {
+      assertEqual(iso(Av.disponivelAte(profIntervalo(), HOJE)), '2027-01-19');
+    });
+
+    await test('sem alocação futura: disponível hoje e sem data de término (null)', () => {
+      const p = preparar([prof('p1', 'Ana')], []).profissionais[0];
+      assertEqual(iso(Av.proximaDisponibilidade(p, HOJE)), HOJE);
+      assertEqual(Av.disponivelAte(p, HOJE), null);
+    });
+
+    await test('parcial hoje e 100% a partir de 16/12 → disponível hoje até 15/12 (D6 considera o término)', () => {
+      const p = preparar([prof('p1', 'Ana')],
+        [aloc('a1', 'p1', 'pr1', '2026-12-01', '2026-12-31', 50),
+         aloc('a2', 'p1', 'pr2', '2026-12-16', '2026-12-31', 50)]).profissionais[0];
+      assertEqual(iso(Av.proximaDisponibilidade(p, HOJE)), HOJE);
+      assertEqual(iso(Av.disponivelAte(p, HOJE)), '2026-12-15');
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
+    // Cenário 7 — Alocação em projeto concluído (D1.1)
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Cenário 7 — Alocação em projeto Concluído (D1.1)');
+
+    await test('alocação de hoje em diante em projeto Concluído é ignorada e sinalizada', () => {
+      const dados = preparar([prof('p1', 'Ana')], [aloc('a1', 'p1', 'pr9', HOJE, '2027-02-28', 100)]);
+      const p = dados.profissionais[0];
+      const cap = Av.capacidade(p, Av.janelaCards(HOJE));
+      assertEqual(cap.horasAlocadas, 0);
+      assertEqual(cap.pessoasEqDisponiveis, 1);
+      assertEqual(cap.inconsistencias.length, 1);
+      const inc = cap.inconsistencias[0];
+      assertEqual(inc.profissionalId, 'p1');
+      assertEqual(inc.projetoId, 'pr9');
+      assertEqual(inc.projetoNome, 'Projeto Antigo');
+      assertEqual(inc.dataInicio, HOJE);
+      assertEqual(inc.dataFim, '2027-02-28');
+      assertEqual(dados.inconsistencias.length, 1, 'Também retornada na lista geral');
+      assertEqual(Av.resumoEquipe(dados.profissionais, Av.janelaCards(HOJE)).inconsistencias.length, 1);
+    });
+
+    await test('alocação passada em projeto Concluído não gera aviso', () => {
+      const dados = preparar([prof('p1', 'Ana')], [aloc('a1', 'p1', 'pr9', '2026-01-01', '2026-06-30', 100)]);
+      assertEqual(dados.inconsistencias.length, 0);
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
+    // Cenário 8 — Cards no fim de semana ou feriado (D8/D9)
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Cenário 8 — Data de referência dos cards (D8/D9)');
+
+    await test('hoje sábado (12/12/2026) → referência segunda 14/12', () => {
+      assertEqual(iso(Av.dataReferenciaCards('2026-12-12')), '2026-12-14');
+    });
+
+    await test('hoje feriado (sex 25/12/2026) → referência segunda 28/12', () => {
+      assertEqual(iso(Av.dataReferenciaCards('2026-12-25')), '2026-12-28');
+    });
+
+    await test('hoje dia útil → referência é hoje, às 00:00 local (mesmo com hora)', () => {
+      const ref = Av.dataReferenciaCards(new Date(2026, 11, 11, 17, 45));
+      assertEqual(iso(ref), HOJE);
+      assertEqual(ref.getHours(), 0);
+    });
+
+    await test('no sábado, os cards são calculados para segunda (alocação só na segunda conta)', () => {
+      const { profissionais } = preparar([prof('p1', 'Ana')], [aloc('a1', 'p1', 'pr1', '2026-12-14', '2026-12-14', 100)], '2026-12-12');
+      const cap = Av.capacidade(profissionais[0], Av.janelaCards('2026-12-12'));
+      assertEqual(cap.horasAlocadas, 8);
+      assertEqual(cap.horasDisponiveis, 0);
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
+    // Cenário 9 — Alocação terminando hoje (D9)
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Cenário 9 — Alocação terminando hoje');
+
+    await test('100% com data fim = hoje conta como 100% alocado hoje', () => {
+      const p = preparar([prof('p1', 'Ana')], [aloc('a1', 'p1', 'pr1', '2026-12-01', HOJE, 100)]).profissionais[0];
+      const cap = Av.capacidade(p, Av.janelaCards(HOJE));
+      assertEqual(cap.horasAlocadas, 8);
+      assertEqual(cap.horasDisponiveis, 0, 'Não está em "Disponíveis Agora"');
+    });
+
+    await test('próxima disponibilidade é o próximo dia útil (seg 14/12)', () => {
+      const p = preparar([prof('p1', 'Ana')], [aloc('a1', 'p1', 'pr1', '2026-12-01', HOJE, 100)]).profissionais[0];
+      assertEqual(iso(Av.proximaDisponibilidade(p, HOJE)), '2026-12-14');
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
+    // Cenário 11 — Dado inconsistente não quebra (RN04)
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Cenário 11 — Dado inconsistente não quebra (RN04)');
+
+    await test('profissional sem nome é ignorado com console.warn e os demais seguem', () => {
+      const { value, msgs } = captureWarn(() => Av.prepararDados({
+        profissionais: [prof('p1', 'Ana'), { id: 'p2', ativo: 'Sim' }, prof('p3', '   ')],
+        alocacoes: [], projetos: PROJ, hoje: HOJE
+      }));
+      assertEqual(value.profissionais.length, 1);
+      assertEqual(value.profissionais[0].id, 'p1');
+      assert(msgs.some(m => m.includes('p2')), 'Warn com o id p2');
+      assert(msgs.some(m => m.includes('p3')), 'Warn com o id p3');
+    });
+
+    await test('alocação com data fora de yyyy-MM-dd ou percentual não numérico é ignorada com warn', () => {
+      const { value, msgs } = captureWarn(() => Av.prepararDados({
+        profissionais: [prof('p1', 'Ana')],
+        alocacoes: [
+          aloc('a1', 'p1', 'pr1', '11/12/2026', '2026-12-31', 100),
+          aloc('a2', 'p1', 'pr1', HOJE, '2026-12-31', 'abc'),
+          aloc('a3', 'p1', 'pr1', HOJE, '2026-12-31', null),
+          aloc('a4', 'p1', 'pr1', HOJE, '2026-12-31', '30')
+        ],
+        projetos: PROJ, hoje: HOJE
+      }));
+      const p = value.profissionais[0];
+      assertEqual(p.alocacoes.length, 1, 'Só a alocação válida (percentual "30") conta');
+      assertEqual(p.alocacoes[0].percentual, 30);
+      ['a1', 'a2', 'a3'].forEach(id => assert(msgs.some(m => m.includes(id)), `Warn com o id ${id}`));
+      assertEqual(Av.capacidade(p, Av.janelaCards(HOJE)).horasAlocadas, 2.4);
+    });
+
+    await test('entradas nulas/indefinidas nunca lançam exceção', () => {
+      captureWarn(() => {
+        const vazio = Av.prepararDados();
+        assertEqual(vazio.profissionais.length, 0);
+        const d = Av.prepararDados({ profissionais: [null, prof('p1', 'Ana')], alocacoes: [null, undefined], projetos: null, hoje: HOJE });
+        assertEqual(d.profissionais.length, 1);
+        assertEqual(Av.capacidade(null, Av.janelaCards(HOJE)).horasPrevistas, 0);
+        assertEqual(Av.resumoEquipe(null, null).totalProfissionais, 0);
+        assertEqual(Av.alocacaoPorDiaUtil(d.profissionais[0], null).length, 0);
+        assertEqual(Av.proximaDisponibilidade(null, 'data-invalida') instanceof Date, true, 'Data inválida cai em hoje');
+        assertEqual(Av.disponivelAte(undefined, HOJE), null);
+      });
+    });
+
+    await test('profissional inativo (ativo = "Não") fica fora do cálculo', () => {
+      const { profissionais } = preparar([prof('p1', 'Ana'), prof('p2', 'Bia', { ativo: 'Não' })], []);
+      assertEqual(profissionais.length, 1);
+      assertEqual(Av.resumoEquipe(profissionais, Av.janelaCards(HOJE)).totalProfissionais, 1);
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
+    // Render final
+    // ════════════════════════════════════════════════════════════════════════
+    document.getElementById('loading').remove();
+    renderResults();
+
+    function renderResults() {
+      const container = document.getElementById('results');
+      const summary   = document.getElementById('summary');
+      container.innerHTML = '';
+
+      const pass  = results.filter(r =>  r.ok).length;
+      const fail  = results.filter(r => !r.ok).length;
+
+      summary.innerHTML = `
+        <span class="s-pass">✔ ${pass} passaram</span>
+        <span class="s-fail">✘ ${fail} falharam</span>
+        <span style="color:#64748b">∑ ${results.length} total</span>
+        ${fail === 0 ? '<span style="color:#22c55e;font-weight:bold">🎉 Todos OK!</span>' : ''}
+      `;
+
+      const bySuite = {};
+      results.forEach(r => { (bySuite[r.suite] = bySuite[r.suite] || []).push(r); });
+
+      for (const [suiteName, tests] of Object.entries(bySuite)) {
+        const div = document.createElement('div');
+        div.className = 'suite';
+        div.innerHTML = `<h2>${suiteName}</h2>`;
+        tests.forEach(t => {
+          const row = document.createElement('div');
+          row.className = `test ${t.ok ? 'pass' : 'fail'}`;
+          row.innerHTML = `
+            <span class="icon">${t.ok ? '✔' : '✘'}</span>
+            <div class="msg">
+              ${t.name}
+              ${t.error ? `<div class="detail">⚠ ${t.error}</div>` : ''}
+            </div>
+          `;
+          div.appendChild(row);
+        });
+        container.appendChild(div);
+      }
+    }
+  </script>
+</body>
+</html>

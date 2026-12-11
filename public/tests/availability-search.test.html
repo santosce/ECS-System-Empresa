@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <title>Testes — availability-search.js</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: monospace; background: #0f172a; color: #e2e8f0; padding: 24px; }
+    h1 { color: #7c3aed; margin-bottom: 24px; font-size: 1.4rem; }
+    h2 { color: #94a3b8; margin: 20px 0 8px; font-size: 0.85rem; text-transform: uppercase; letter-spacing: 1px; }
+    .suite { background: #1e293b; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+    .test { padding: 6px 10px; border-radius: 4px; margin: 4px 0; font-size: 0.9rem; display: flex; align-items: flex-start; gap: 10px; }
+    .pass { background: #14532d22; border-left: 3px solid #22c55e; }
+    .fail { background: #7f1d1d22; border-left: 3px solid #ef4444; }
+    .icon { font-size: 1rem; flex-shrink: 0; }
+    .msg  { flex: 1; }
+    .detail { font-size: 0.8rem; color: #f87171; margin-top: 2px; }
+    #summary { position: sticky; top: 0; background: #0f172a; padding: 12px 0 16px; display: flex; gap: 24px; font-size: 0.9rem; }
+    .s-pass { color: #22c55e; } .s-fail { color: #ef4444; }
+    #loading { color: #64748b; margin-top: 12px; }
+  </style>
+</head>
+<body>
+  <h1>🧪 Testes — modules/availability-search.js (Buscar Profissionais Disponíveis)</h1>
+  <div id="summary"></div>
+  <div id="loading">⏳ Carregando testes...</div>
+  <div id="results"></div>
+
+  <script type="importmap">
+  {
+    "imports": {
+      "/js/config/firebase-config.js":   "/tests/mocks/firebase-config.mock.js",
+      "/js/state/app-state.js":          "/tests/mocks/app-state.mock.js",
+      "/js/core/utils.js":               "/tests/mocks/utils.mock.js",
+      "/js/core/navigation.js":          "/tests/mocks/navigation.mock.js",
+      "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js": "/tests/mocks/firestore.mock.js"
+    }
+  }
+  </script>
+
+  <script type="module">
+    // ── Mini framework ──────────────────────────────────────────────────────
+    const results = [];
+    let currentSuite = 'Geral';
+    function suite(name) { currentSuite = name; }
+    async function test(name, fn) {
+      try { await fn(); results.push({ suite: currentSuite, name, ok: true }); }
+      catch (e) { results.push({ suite: currentSuite, name, ok: false, error: e.message }); }
+    }
+    function assert(c, msg = 'Assertion falhou') { if (!c) throw new Error(msg); }
+    function assertEqual(a, b, msg) {
+      if (a !== b) throw new Error(msg || `Esperado ${JSON.stringify(b)}, recebido ${JSON.stringify(a)}`);
+    }
+    function assertContains(str, sub, msg) {
+      if (!String(str).includes(sub)) throw new Error(msg || `"${sub}" não encontrado em "${str}"`);
+    }
+
+    import * as S from '/js/modules/availability-search.js';
+    import * as D from '/js/modules/dashboard.js';
+    import * as BD from '/js/core/business-days.js';
+
+    const HOJE = '2026-12-11';     // sexta-feira, dia útil
+    const prof = (id, nome, extra = {}) => ({ id, nome, perfil: 'Dev', ativo: 'Sim', time: 'Squad A', ...extra });
+    const aloc = (id, profissionalId, projetoId, dataInicio, dataFim, percentual) =>
+      ({ id, profissionalId, projetoId, dataInicio, dataFim, percentual });
+    const PROJ = [
+      { id: 'pr1', nome: 'Projeto Alpha', status: 'Em Andamento' },
+      { id: 'pr2', nome: 'Projeto Beta',  status: 'Em Andamento' },
+      { id: 'pr9', nome: 'Projeto Antigo', status: 'Concluído' }
+    ];
+
+    function quiet(fn) {
+      const w = console.warn; console.warn = () => {};
+      try { return fn(); } finally { console.warn = w; }
+    }
+    const buscar = (profissionais, alocacoes, de, ate, extra = {}) =>
+      quiet(() => S.calcularBuscaDisponibilidade({ profissionais, alocacoes, projetos: PROJ, de, ate, hoje: HOJE, ...extra }));
+    const linhaDe = (r, id) => r.linhas.find(l => l.prof.id === id);
+
+    // ════════════════════════════════════════════════════════════════════
+    suite('D1 — Validação do período');
+
+    await test('data De anterior a hoje: busca não executa e orienta usar data a partir de hoje', () => {
+      const r = buscar([prof('p1', 'Ana')], [], '2026-12-10', '2026-12-31');
+      assertEqual(r.valido, false);
+      assertContains(r.mensagem, 'a partir de hoje');
+      assertEqual(r.linhas, undefined);
+    });
+
+    await test('data De = hoje é aceita', () => {
+      assertEqual(buscar([prof('p1', 'Ana')], [], HOJE, HOJE).valido, true);
+    });
+
+    await test('Até anterior a De é rejeitada', () => {
+      const r = buscar([prof('p1', 'Ana')], [], '2026-12-20', '2026-12-15');
+      assertEqual(r.valido, false);
+    });
+
+    await test('período só com fim de semana é rejeitado (sem dias úteis — D7)', () => {
+      const r = buscar([prof('p1', 'Ana')], [], '2026-12-12', '2026-12-13');
+      assertEqual(r.valido, false);
+      assertContains(r.mensagem, 'dias úteis');
+    });
+
+    // ════════════════════════════════════════════════════════════════════
+    suite('D4 — Sobrealocação sem corte em 100%');
+
+    await test('profissional com 120% no período mostra 120% com indicador de sobrealocação', () => {
+      const r = buscar([prof('p1', 'Ana')],
+        [aloc('a1', 'p1', 'pr1', '2026-12-01', '2026-12-31', 70), aloc('a2', 'p1', 'pr2', '2026-12-01', '2026-12-31', 50)],
+        '2026-12-14', '2026-12-18');
+      const l = linhaDe(r, 'p1');
+      assertEqual(l.percentualAlocado, 120);
+      assertEqual(l.sobrealocado, true);
+      assertEqual(l.disponibilidade, 0);
+      const html = S.renderLinhaDisponibilidade(l);
+      assertContains(html, '120% ⚠️');
+      assertContains(html, 'Sobre-alocado');
+    });
+
+    await test('fim de semana e feriado (25/12) ficam fora do cálculo (D7)', () => {
+      // 21–25/12/2026: 4 dias úteis (25/12 feriado); alocação de 100% apenas no Natal e no fim de semana
+      const r = buscar([prof('p1', 'Ana')],
+        [aloc('a1', 'p1', 'pr1', '2026-12-25', '2026-12-27', 100)], '2026-12-21', '2026-12-27');
+      assertEqual(r.cards.diasUteis, 4);
+      assertEqual(linhaDe(r, 'p1').disponibilidade, 100);
+    });
+
+    // ════════════════════════════════════════════════════════════════════
+    suite('D5 — Próxima disponibilidade considera intervalos');
+
+    await test('100% até 10/01 e novo 100% a partir de 20/01: próxima = primeiro dia útil após 10/01', () => {
+      const r = buscar([prof('p1', 'Ana')],
+        [aloc('a1', 'p1', 'pr1', '2026-12-01', '2027-01-10', 100), aloc('a2', 'p1', 'pr2', '2027-01-20', '2027-03-31', 100)],
+        '2027-01-01', '2027-01-31');
+      const l = linhaDe(r, 'p1');
+      assertEqual(BD.toISODateLocal(l.proximaData), '2027-01-11');
+      assertContains(l.proximaDisponibilidade, '11/01/2027');
+    });
+
+    await test('profissional livre no início da janela: "Disponível em" no primeiro dia útil', () => {
+      const r = buscar([prof('p1', 'Ana')], [], '2026-12-12', '2026-12-18');
+      assertContains(linhaDe(r, 'p1').proximaDisponibilidade, '✓ Disponível em 14/12/2026');
+    });
+
+    // ════════════════════════════════════════════════════════════════════
+    suite('D1.1 — Projeto Concluído');
+
+    await test('alocação em projeto Concluído não entra no cálculo e gera aviso ⚠️ com projeto e período', () => {
+      const r = buscar([prof('p1', 'Ana')],
+        [aloc('a1', 'p1', 'pr9', '2026-12-01', '2026-12-31', 100)], '2026-12-14', '2026-12-18');
+      const l = linhaDe(r, 'p1');
+      assertEqual(l.disponibilidade, 100);
+      assertEqual(l.totalAlocacoes, 0);
+      assertEqual(l.avisoConcluido, 'Alocação em projeto concluído: Projeto Antigo (01/12/2026 a 31/12/2026)');
+      const html = S.renderLinhaDisponibilidade(l);
+      assertContains(html, 'data-aviso-concluido');
+      assertContains(html, 'title="Alocação em projeto concluído: Projeto Antigo (01/12/2026 a 31/12/2026)"');
+    });
+
+    // ════════════════════════════════════════════════════════════════════
+    suite('D2/D3 — Cards iguais ao Dashboard › Profissionais');
+
+    await test('De = Até = hoje e sem filtro: horas e pessoas-eq. iguais ao Dashboard', () => {
+      const profs = [prof('p1', 'Ana'), prof('p2', 'Bia', { perfil: 'QA' }), prof('p3', 'Caio'), prof('p4', 'Inativo', { ativo: 'Não' })];
+      const alocs = [
+        aloc('a1', 'p1', 'pr1', '2026-12-01', '2026-12-31', 50),
+        aloc('a2', 'p2', 'pr2', '2026-12-01', '2026-12-31', 120),
+        aloc('a3', 'p3', 'pr9', '2026-12-01', '2026-12-31', 100),
+        aloc('a4', 'p4', 'pr1', '2026-12-01', '2026-12-31', 100)
+      ];
+      const r = buscar(profs, alocs, HOJE, HOJE);
+      const v = quiet(() => D.calcularVisaoProfissionais({ profissionais: profs, alocacoes: alocs, projetos: PROJ, hoje: HOJE }));
+      ['total', 'pessoasAlocadas', 'pessoasDisponiveis', 'horasAlocadas', 'horasDisponiveis', 'pctAlocado', 'pctDisponivel']
+        .forEach(k => assertEqual(r.cards[k], v.cards[k], `${k}: busca=${r.cards[k]} dashboard=${v.cards[k]}`));
+      assertEqual(r.cards.pessoasAlocadas, 1.5);
+      assertEqual(r.cards.horasDisponiveis, 12);
+    });
+
+    await test('parcial conta proporcionalmente (50% → faixa Parcial, 4h alocadas/dia)', () => {
+      const r = buscar([prof('p1', 'Ana')], [aloc('a1', 'p1', 'pr1', '2026-12-01', '2026-12-31', 50)], HOJE, HOJE);
+      assertEqual(r.cards.parcialmente, 1);
+      assertEqual(r.cards.horasAlocadas, 4);
+      assertEqual(linhaDe(r, 'p1').disponibilidade, 50);
+    });
+
+    await test('filtro de perfil restringe linhas e cards', () => {
+      const r = buscar([prof('p1', 'Ana'), prof('p2', 'Bia', { perfil: 'QA' })], [], HOJE, HOJE, { perfil: 'QA' });
+      assertEqual(r.cards.total, 1);
+      assertEqual(r.linhas[0].prof.id, 'p2');
+    });
+
+    // ════════════════════════════════════════════════════════════════════
+    suite('Coluna Time');
+
+    await test('Time vazio exibe "—" (não "undefined")', () => {
+      const r = buscar([prof('p1', 'Ana', { time: undefined })], [], HOJE, HOJE);
+      const html = S.renderLinhaDisponibilidade(linhaDe(r, 'p1'));
+      assert(!html.includes('undefined'), 'HTML contém "undefined"');
+      assertContains(html, '>—<');
+    });
+
+    // ── Execução ──────────────────────────────────────────────────────────
+    document.getElementById('loading').remove();
+    renderResults();
+    window.__testResults = results;
+    document.title = `${results.filter(r => !r.ok).length === 0 ? 'PASS' : 'FAIL'} ${results.filter(r => r.ok).length}/${results.length}`;
+
+    function renderResults() {
+      const container = document.getElementById('results');
+      const summary   = document.getElementById('summary');
+      container.innerHTML = '';
+
+      const pass  = results.filter(r =>  r.ok).length;
+      const fail  = results.filter(r => !r.ok).length;
+
+      summary.innerHTML = `
+        <span class="s-pass">✔ ${pass} passaram</span>
+        <span class="s-fail">✘ ${fail} falharam</span>
+        <span style="color:#64748b">∑ ${results.length} total</span>
+        ${fail === 0 ? '<span style="color:#22c55e;font-weight:bold">🎉 Todos OK!</span>' : ''}
+      `;
+
+      const bySuite = {};
+      results.forEach(r => { (bySuite[r.suite] = bySuite[r.suite] || []).push(r); });
+
+      for (const [suiteName, tests] of Object.entries(bySuite)) {
+        const div = document.createElement('div');
+        div.className = 'suite';
+        div.innerHTML = `<h2>${suiteName}</h2>`;
+        tests.forEach(t => {
+          const row = document.createElement('div');
+          row.className = `test ${t.ok ? 'pass' : 'fail'}`;
+          row.innerHTML = `
+            <span class="icon">${t.ok ? '✔' : '✘'}</span>
+            <div class="msg">
+              ${t.name}
+              ${t.error ? `<div class="detail">⚠ ${t.error}</div>` : ''}
+            </div>
+          `;
+          div.appendChild(row);
+        });
+        container.appendChild(div);
+      }
+    }
+  </script>
+</body>
+</html>

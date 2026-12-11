@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <title>Testes — dashboard.js (Profissionais)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: monospace; background: #0f172a; color: #e2e8f0; padding: 24px; }
+    h1 { color: #7c3aed; margin-bottom: 24px; font-size: 1.4rem; }
+    h2 { color: #94a3b8; margin: 20px 0 8px; font-size: 0.85rem; text-transform: uppercase; letter-spacing: 1px; }
+    .suite { background: #1e293b; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+    .test { padding: 6px 10px; border-radius: 4px; margin: 4px 0; font-size: 0.9rem; display: flex; align-items: flex-start; gap: 10px; }
+    .pass { background: #14532d22; border-left: 3px solid #22c55e; }
+    .fail { background: #7f1d1d22; border-left: 3px solid #ef4444; }
+    .icon { font-size: 1rem; flex-shrink: 0; }
+    .msg  { flex: 1; }
+    .detail { font-size: 0.8rem; color: #f87171; margin-top: 2px; }
+    #summary { position: sticky; top: 0; background: #0f172a; padding: 12px 0 16px; display: flex; gap: 24px; font-size: 0.9rem; }
+    .s-pass { color: #22c55e; } .s-fail { color: #ef4444; }
+    #loading { color: #64748b; margin-top: 12px; }
+  </style>
+</head>
+<body>
+  <h1>🧪 Testes — modules/dashboard.js › Profissionais (task #35434)</h1>
+  <div id="summary"></div>
+  <div id="loading">⏳ Carregando testes...</div>
+  <div id="results"></div>
+
+  <script type="importmap">
+  {
+    "imports": {
+      "/js/config/firebase-config.js":   "/tests/mocks/firebase-config.mock.js",
+      "/js/state/app-state.js":          "/tests/mocks/app-state.mock.js",
+      "/js/core/utils.js":               "/tests/mocks/utils.mock.js",
+      "/js/core/navigation.js":          "/tests/mocks/navigation.mock.js",
+      "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js": "/tests/mocks/firestore.mock.js"
+    }
+  }
+  </script>
+
+  <script type="module">
+    // ── Mini framework ──────────────────────────────────────────────────────
+    const results = [];
+    let currentSuite = 'Geral';
+    function suite(name) { currentSuite = name; }
+    async function test(name, fn) {
+      try { await fn(); results.push({ suite: currentSuite, name, ok: true }); }
+      catch (e) { results.push({ suite: currentSuite, name, ok: false, error: e.message }); }
+    }
+    function assert(c, msg = 'Assertion falhou') { if (!c) throw new Error(msg); }
+    function assertEqual(a, b, msg) {
+      if (a !== b) throw new Error(msg || `Esperado ${JSON.stringify(b)}, recebido ${JSON.stringify(a)}`);
+    }
+
+    import * as D from '/js/modules/dashboard.js';
+
+    const HOJE = '2026-12-11';     // sexta-feira, dia útil
+    const SABADO = '2026-12-12';
+    const prof = (id, nome, extra = {}) => ({ id, nome, perfil: 'Dev', ativo: 'Sim', ...extra });
+    const aloc = (id, profissionalId, projetoId, dataInicio, dataFim, percentual) =>
+      ({ id, profissionalId, projetoId, dataInicio, dataFim, percentual });
+    const PROJ = [
+      { id: 'pr1', nome: 'Projeto Alpha', status: 'Em Andamento' },
+      { id: 'pr2', nome: 'Projeto Beta',  status: 'Em Andamento' },
+      { id: 'pr9', nome: 'Projeto Antigo', status: 'Concluído' }
+    ];
+    function visao(profissionais, alocacoes, hoje = HOJE) {
+      const warn = console.warn; console.warn = () => {};
+      try { return D.calcularVisaoProfissionais({ profissionais, alocacoes, projetos: PROJ, hoje }); }
+      finally { console.warn = warn; }
+    }
+
+    // A 100%, B 50%, C 0%, D 0%
+    const EQUIPE = [prof('a', 'Ana'), prof('b', 'Bruno'), prof('c', 'Carla'), prof('d', 'Diego')];
+    const ALOC_EQUIPE = [
+      aloc('x1', 'a', 'pr1', '2026-12-01', '2026-12-31', 100),
+      aloc('x2', 'b', 'pr2', '2026-12-01', '2026-12-31', 50)
+    ];
+
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Cards Alocados / Disponíveis (D2/D3/D7/D8)');
+
+    await test('A 100%, B 50%, C 0%, D 0% → Alocados 1,5 (12h; 37,5%) e Disponíveis 2,5 (20h; 62,5%)', () => {
+      const v = visao(EQUIPE, ALOC_EQUIPE);
+      assertEqual(D.formatarDecimal1(v.cards.pessoasAlocadas), '1,5');
+      assertEqual(D.formatarDecimal1(v.cards.pessoasDisponiveis), '2,5');
+      assertEqual(v.cards.horasAlocadas, 12);
+      assertEqual(v.cards.horasDisponiveis, 20);
+      assertEqual(D.formatarDecimal1(v.cards.pctAlocado), '37,5');
+      assertEqual(D.formatarDecimal1(v.cards.pctDisponivel), '62,5');
+    });
+
+    await test('Alocados + Disponíveis = Total de Profissionais', () => {
+      const v = visao(EQUIPE, ALOC_EQUIPE);
+      assertEqual(v.cards.total, 4);
+      assertEqual(v.cards.pessoasAlocadas + v.cards.pessoasDisponiveis, v.cards.total);
+    });
+
+    await test('Soma fecha o total mesmo com dízima (3 profs, um 33%)', () => {
+      const v = visao([prof('a', 'A'), prof('b', 'B'), prof('c', 'C')], [aloc('x', 'a', 'pr1', HOJE, HOJE, 33.33)]);
+      assertEqual(Math.round((v.cards.pessoasAlocadas + v.cards.pessoasDisponiveis) * 10) / 10, 3);
+    });
+
+    await test('Alerta usa o mesmo valor do card Disponíveis', () => {
+      const v = visao(EQUIPE, ALOC_EQUIPE);
+      const texto = D.textoAlertaDisponibilidade(v);
+      assert(texto.startsWith(D.formatarDecimal1(v.cards.pessoasDisponiveis) + ' '), `Alerta: "${texto}"`);
+    });
+
+    await test('Sábado → referência é a segunda-feira seguinte ("seg 14/12")', () => {
+      const v = visao(EQUIPE, [aloc('x', 'a', 'pr1', '2026-12-14', '2026-12-14', 100)], SABADO);
+      assertEqual(D.formatarReferencia(v.referencia), 'seg 14/12');
+      assertEqual(D.formatarDecimal1(v.cards.pessoasAlocadas), '1,0', 'cálculo deve usar a segunda');
+    });
+
+    await test('Alocação que terminou ontem → 100% disponível nos cards e na tabela', () => {
+      const v = visao([prof('a', 'Ana')], [aloc('x', 'a', 'pr1', '2026-11-01', '2026-12-10', 100)]);
+      assertEqual(v.cards.pessoasDisponiveis, 1);
+      assertEqual(v.linhas.length, 1);
+      assertEqual(v.linhas[0].percentualDisponivel, 100);
+      assertEqual(v.linhas[0].isAvailableNow, true);
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Tabela Profissionais Disponíveis (D1/D1.1/D5/D6)');
+
+    await test('Todos com algum % disponível aparecem em "Disponíveis Agora"', () => {
+      const v = visao(EQUIPE, ALOC_EQUIPE);
+      const agora = v.linhas.filter(l => l.isAvailableNow).map(l => l.nome);
+      assertEqual(JSON.stringify(agora), JSON.stringify(['Bruno', 'Carla', 'Diego']));
+      assertEqual(v.linhas.find(l => l.nome === 'Bruno').percentualDisponivel, 50);
+    });
+
+    await test('Projeto Concluído: profissional disponível com aviso ⚠️ (projeto e período)', () => {
+      const v = visao([prof('a', 'Ana')], [aloc('x', 'a', 'pr9', '2026-12-11', '2026-12-31', 100)]);
+      assertEqual(v.cards.pessoasDisponiveis, 1);
+      const l = v.linhas[0];
+      assertEqual(l.percentualDisponivel, 100);
+      assertEqual(l.aviso, 'Alocação em projeto concluído: Projeto Antigo (11/12/2026 a 31/12/2026)');
+    });
+
+    await test('"Disponível até" = último dia útil antes de voltar a 100% (D6)', () => {
+      const v = visao([prof('a', 'Ana')], [aloc('x', 'a', 'pr1', '2026-12-16', '2026-12-31', 100)]);
+      const l = v.linhas[0];
+      assertEqual(l.disponivelDe, '11/12/2026');
+      assertEqual(l.disponivelAte, '15/12/2026');
+      assertEqual(l.proximaData, '16/12/2026');
+      assertEqual(l.proximoProjeto, 'Projeto Alpha');
+    });
+
+    await test('100% hoje e livre em ≤ 60 dias → "Disponíveis em Breve"', () => {
+      const v = visao([prof('a', 'Ana')], [aloc('x', 'a', 'pr1', '2026-12-01', '2026-12-18', 100)]);
+      assertEqual(v.linhas.length, 1);
+      assertEqual(v.linhas[0].isAvailableNow, false);
+      assertEqual(v.linhas[0].disponivelDe, '21/12/2026');
+      assertEqual(v.linhas[0].disponivelAte, '∞');
+    });
+
+    await test('100% e só libera após 60 dias → fora da tabela', () => {
+      const v = visao([prof('a', 'Ana')], [aloc('x', 'a', 'pr1', '2026-12-01', '2027-06-30', 100)]);
+      assertEqual(v.linhas.length, 0);
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Filtros, exportação e robustez (herdado US3)');
+
+    await test('Filtro por perfil sem resultado → lista vazia (mensagem de filtro)', () => {
+      const v = visao(EQUIPE, ALOC_EQUIPE);
+      assertEqual(D.filtrarLinhas(v.linhas, '', 'QA').length, 0);
+      assertEqual(D.MSG_FILTRO_SEM_RESULTADO, 'Nenhum profissional encontrado para os filtros aplicados');
+      assert(D.MSG_FILTRO_SEM_RESULTADO !== D.MSG_SEM_DISPONIVEIS);
+    });
+
+    await test('Filtro por nome tolerante a nome vazio', () => {
+      const linhas = [{ nome: '' , perfil: 'Dev' }, { nome: null, perfil: 'Dev' }, { nome: 'Carla', perfil: 'Dev' }];
+      assertEqual(D.filtrarLinhas(linhas, 'car', '').length, 1);
+    });
+
+    await test('Profissional sem nome não quebra o cálculo', () => {
+      const v = visao([prof('a', ''), prof('b', 'Bruno')], []);
+      assertEqual(v.linhas.length, 1);
+    });
+
+    await test('Exportação: mesmas colunas e mesmos profissionais exibidos', () => {
+      const v = visao(EQUIPE, ALOC_EQUIPE);
+      const exibidas = D.filtrarLinhas(v.linhas, 'ar', '');
+      const xls = D.linhasExportacao(exibidas);
+      assertEqual(xls[0].length, 9);
+      assertEqual(JSON.stringify(xls.slice(1).map(r => r[0])), JSON.stringify(exibidas.map(l => l.nome)));
+    });
+
+    // ── Render ──────────────────────────────────────────────────────────────
+    document.getElementById('loading').remove();
+    const pass = results.filter(r => r.ok).length;
+    const fail = results.length - pass;
+    document.getElementById('summary').innerHTML =
+      `<span class="s-pass">✅ ${pass} passou</span><span class="s-fail">❌ ${fail} falhou</span><span>Total: ${results.length}</span>`;
+    const bySuite = {};
+    results.forEach(r => (bySuite[r.suite] ||= []).push(r));
+    document.getElementById('results').innerHTML = Object.entries(bySuite).map(([s, rs]) => `
+      <h2>${s}</h2><div class="suite">${rs.map(r => `
+        <div class="test ${r.ok ? 'pass' : 'fail'}"><span class="icon">${r.ok ? '✅' : '❌'}</span>
+          <div class="msg">${r.name}${r.ok ? '' : `<div class="detail">${r.error}</div>`}</div></div>`).join('')}
+      </div>`).join('');
+    window.__TEST_RESULTS__ = { pass, fail, results };
+  </script>
+</body>
+</html>

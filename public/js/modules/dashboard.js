@@ -3,7 +3,16 @@
 // VERSÃO REORGANIZADA v4.1.0 - 2 tabs apenas (Projetos e Profissionais)
 
 import { getProfissionais, getProjetos, getAlocacoes } from '../state/app-state.js';
-import { formatDate } from '../core/utils.js';
+import { formatDate, showNotification } from '../core/utils.js';
+import { toISODateLocal, toLocalMidnight, addDias } from '../core/business-days.js';
+import {
+    prepararDados,
+    dataReferenciaCards,
+    janelaCards,
+    resumoEquipe,
+    proximaDisponibilidade,
+    disponivelAte
+} from './availability.js';
 
 // ===== VARIÁVEIS DE GRÁFICOS =====
 let projectGanttChart = null;
@@ -211,48 +220,170 @@ function updateProjectGanttChart() {
     console.log(`📊 Gantt renderizado: ${projetosFiltrados.length} projetos, filtro: ${currentGanttFilter}`);
 }
 
+// ===== VISÃO DE PROFISSIONAIS (regra única — módulo availability.js) =====
+// Task #35434: cards Alocados/Disponíveis, alerta e tabela de Profissionais
+// Disponíveis usam o MESMO cálculo (D1, D2, D3, D5, D6, D7, D8). O módulo é
+// chamado UMA vez por renderização (updateProfessionalsView) com a mesma data
+// de referência; os filtros da tabela apenas re-filtram o resultado em cache.
+
+/** Horizonte (dias corridos) do grupo "Disponíveis em Breve". */
+export const HORIZONTE_DISPONIVEIS_DIAS = 60;
+
+export const MSG_SEM_DISPONIVEIS = 'Nenhum profissional disponível no momento';
+export const MSG_FILTRO_SEM_RESULTADO = 'Nenhum profissional encontrado para os filtros aplicados';
+export const MSG_ERRO_TABELA = 'Não foi possível carregar os profissionais disponíveis. Atualize a página e tente novamente.';
+
+const DIAS_SEMANA_ABREV = ['dom', 'seg', 'ter', 'qua', 'qui', 'sex', 'sáb'];
+
+/** Resultado da última renderização (cards + tabela). */
+let _visaoAtual = null;
+/** Linhas exibidas na tabela (base da exportação Excel). */
+let _linhasExibidas = [];
+
+function _arred1(n) {
+    return Math.round((Number(n) || 0) * 10) / 10;
+}
+
+/** 1,5 — número com 1 casa decimal em pt-BR. */
+export function formatarDecimal1(n) {
+    return _arred1(n).toLocaleString('pt-BR', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+}
+
+/** 'seg 14/12' */
+export function formatarReferencia(data) {
+    if (!(data instanceof Date) || isNaN(data.getTime())) return '—';
+    const dd = String(data.getDate()).padStart(2, '0');
+    const mm = String(data.getMonth() + 1).padStart(2, '0');
+    return `${DIAS_SEMANA_ABREV[data.getDay()]} ${dd}/${mm}`;
+}
+
+function _formatarData(data) {
+    return data instanceof Date && !isNaN(data.getTime()) ? formatDate(toISODateLocal(data)) : '—';
+}
+
+function _escapeHtml(valor) {
+    return String(valor ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+/** % somado (sem limite) das alocações do profissional (já preparadas) que cobrem a data. */
+function _percentualNaData(prof, data) {
+    const t = data.getTime();
+    return (prof.alocacoes || [])
+        .filter(a => a.inicio.getTime() <= t && t <= a.fim.getTime())
+        .reduce((soma, a) => soma + a.percentual, 0);
+}
+
+/** Texto do aviso D1.1 para as alocações em projeto Concluído do profissional. */
+export function textoAvisoConcluido(inconsistencias) {
+    return (inconsistencias || [])
+        .map(inc => `Alocação em projeto concluído: ${inc.projetoNome || 'Projeto Desconhecido'} (${formatDate(inc.dataInicio)} a ${formatDate(inc.dataFim)})`)
+        .join('\n');
+}
+
+/**
+ * Valores dos cards a partir do resumo do módulo, garantindo
+ * Alocados + Disponíveis = Total (pessoas, horas e %) após o arredondamento.
+ */
+export function valoresCards(resumo) {
+    const total = resumo?.totalProfissionais || 0;
+    const pessoasAlocadas = _arred1(resumo?.pessoasEqAlocadas);
+    const horasAlocadas = _arred1(resumo?.horasAlocadas);
+    const pctAlocado = resumo?.horasPrevistas > 0 ? _arred1(resumo.pctAlocado) : 0;
+    return {
+        total,
+        pessoasAlocadas,
+        pessoasDisponiveis: _arred1(total - pessoasAlocadas),
+        horasAlocadas,
+        horasDisponiveis: _arred1((resumo?.horasPrevistas || 0) - horasAlocadas),
+        pctAlocado,
+        pctDisponivel: resumo?.horasPrevistas > 0 ? _arred1(100 - pctAlocado) : 0
+    };
+}
+
+/**
+ * Calcula, numa única passada pelo módulo de disponibilidade, os dados dos
+ * cards e as linhas da tabela de Profissionais Disponíveis. Função pura.
+ *
+ * @returns {{ referencia: Date, resumo: object, cards: object, linhas: Array }}
+ */
+export function calcularVisaoProfissionais({ profissionais = [], alocacoes = [], projetos = [], hoje = new Date() } = {}) {
+    const hojeRef = toLocalMidnight(hoje) || toLocalMidnight(new Date());
+    const { profissionais: profs } = prepararDados({ profissionais, alocacoes, projetos, hoje: hojeRef });
+
+    const referencia = dataReferenciaCards(hojeRef);                    // D8
+    const resumo = resumoEquipe(profs, janelaCards(hojeRef));           // D2/D3/D7
+    const limite = addDias(hojeRef, HORIZONTE_DISPONIVEIS_DIAS);
+
+    const linhas = [];
+    for (const { profissional: prof, capacidade: cap } of resumo.porProfissional) {
+        const disponivelAgora = cap.pessoasEqDisponiveis > 0;
+        const disponivelDe = disponivelAgora ? referencia : proximaDisponibilidade(prof, referencia); // D5
+        if (!disponivelDe || disponivelDe > limite) continue;
+
+        const ate = disponivelAte(prof, disponivelDe);                   // D6
+        const pctAtual = cap.pctPico;                                    // % do dia de referência (sem limite — D4)
+        const pctNoInicio = disponivelAgora ? pctAtual : _percentualNaData(prof, disponivelDe);
+        const pctDisponivel = Math.max(0, 100 - Math.min(pctNoInicio, 100));
+
+        const alocacoesOrdenadas = [...prof.alocacoes].sort((a, b) => a.inicio - b.inicio);
+        const proxima = alocacoesOrdenadas.find(a => a.inicio > disponivelDe) || null;
+        const ultimoFim = alocacoesOrdenadas.reduce((max, a) => (!max || a.fim > max ? a.fim : max), null);
+
+        linhas.push({
+            id: prof.id,
+            nome: prof.nome || '',
+            perfil: prof.perfil || '',
+            alocadoAte: ultimoFim ? _formatarData(ultimoFim) : '—',
+            percentualAtual: Math.round(pctAtual),
+            disponivelDe: _formatarData(disponivelDe),
+            disponivelAte: ate ? _formatarData(ate) : '∞',
+            percentualDisponivel: Math.round(pctDisponivel),
+            proximaData: proxima ? _formatarData(proxima.inicio) : '—',
+            percentualProxima: proxima ? `${Math.round(_percentualNaData(prof, proxima.inicio))}%` : '—',
+            proximoProjeto: proxima ? (proxima.projetoNome || 'Projeto Desconhecido') : 'Sem alocação',
+            isAvailableNow: disponivelAgora,
+            aviso: textoAvisoConcluido(prof.inconsistencias)               // D1.1
+        });
+    }
+
+    const porNome = (a, b) => (a.nome || '').localeCompare(b.nome || '', 'pt-BR');
+    const agora = linhas.filter(l => l.isAvailableNow).sort(porNome);
+    const emBreve = linhas.filter(l => !l.isAvailableNow).sort(porNome);
+
+    return { referencia, resumo, cards: valoresCards(resumo), linhas: [...agora, ...emBreve] };
+}
+
+/** Filtro de nome/perfil da tabela, tolerante a nome/perfil vazio. */
+export function filtrarLinhas(linhas, filtroNome = '', filtroPerfil = '') {
+    const nome = String(filtroNome || '').toLowerCase().trim();
+    return (linhas || []).filter(l =>
+        (!nome || String(l.nome || '').toLowerCase().includes(nome)) &&
+        (!filtroPerfil || l.perfil === filtroPerfil)
+    );
+}
+
 // ===== ATUALIZAR VISÃO DE PROFISSIONAIS =====
 function updateProfessionalsView() {
-    const profissionais = getProfissionais().filter(p => p.ativo !== 'Não');
-    const alocacoes = getAlocacoes();
-    const today = new Date();
-    
-    // Total de profissionais
-    const totalProfs = profissionais.length;
-    
-    // Profissionais alocados hoje (apenas ativos)
-    const profsAtivosIds = new Set(profissionais.map(p => p.id));
-    const profsAlocadosSet = new Set();
-    alocacoes.forEach(aloc => {
-        if (!profsAtivosIds.has(aloc.profissionalId)) return;
-        const start = new Date(aloc.dataInicio + 'T00:00:00');
-        const end = new Date(aloc.dataFim + 'T00:00:00');
-        if (start <= today && end >= today) {
-            profsAlocadosSet.add(aloc.profissionalId);
-        }
-    });
-    const totalAlocados = profsAlocadosSet.size;
-    const totalDesalocados = totalProfs - totalAlocados;
-    
-    // Percentuais
-    const percentAlocados = totalProfs > 0 ? Math.round((totalAlocados / totalProfs) * 100) : 0;
-    const percentDesalocados = 100 - percentAlocados;
-    
-    // Atualizar cards
-    const elTotalProfs = document.querySelector('[data-metric="dash-total-profs"]');
-    const elTotalProfsPerfil = document.querySelector('[data-metric="dash-total-profs-perfil"]');
-    const elAlocados = document.querySelector('[data-metric="dash-profs-alocados"]');
-    const elDesalocados = document.querySelector('[data-metric="dash-profs-desalocados"]');
-    const elPercentAlocados = document.querySelector('[data-metric="dash-percent-alocados"]');
-    const elPercentDesalocados = document.querySelector('[data-metric="dash-percent-desalocados"]');
-    
-    if (elTotalProfs) elTotalProfs.textContent = totalProfs;
-    if (elTotalProfsPerfil) elTotalProfsPerfil.textContent = totalProfs;
-    if (elAlocados) elAlocados.textContent = totalAlocados;
-    if (elDesalocados) elDesalocados.textContent = totalDesalocados;
-    if (elPercentAlocados) elPercentAlocados.textContent = percentAlocados;
-    if (elPercentDesalocados) elPercentDesalocados.textContent = percentDesalocados;
-    
+    try {
+        _visaoAtual = calcularVisaoProfissionais({
+            profissionais: getProfissionais(),
+            alocacoes: getAlocacoes(),
+            projetos: getProjetos(),
+            hoje: new Date()
+        });
+    } catch (e) {
+        console.error('❌ Erro ao calcular a visão de Profissionais:', e);
+        _visaoAtual = null;
+    }
+
+    updateProfessionalCards(_visaoAtual);
+    updateAvailabilityAlert(_visaoAtual);
+
     // Breakdown por perfil
     updateProfileBreakdown();
 
@@ -260,14 +391,179 @@ function updateProfessionalsView() {
     const perfilSelect = document.getElementById('disp-filter-perfil');
     if (perfilSelect) {
         const valorAtual = perfilSelect.value;
-        const perfis = [...new Set(profissionais.map(p => p.perfil).filter(Boolean))].sort();
+        const perfis = [...new Set(getProfissionais().filter(p => p.ativo !== 'Não').map(p => p.perfil).filter(Boolean))].sort();
         perfilSelect.innerHTML = '<option value="">Todos os Perfis</option>' +
-            perfis.map(pf => `<option value="${pf}">${pf}</option>`).join('');
+            perfis.map(pf => `<option value="${_escapeHtml(pf)}">${_escapeHtml(pf)}</option>`).join('');
         perfilSelect.value = valorAtual;
     }
 
-    // Renderizar tabela de disponíveis
+    // Renderizar tabela de disponíveis (reaproveita o mesmo cálculo)
     renderAvailableProfessionals();
+}
+
+// ===== CARDS ALOCADOS / DISPONÍVEIS =====
+function updateProfessionalCards(visao) {
+    const c = visao?.cards || valoresCards(null);
+    const set = (metric, valor) => {
+        document.querySelectorAll(`[data-metric="${metric}"]`).forEach(el => { el.textContent = valor; });
+    };
+
+    set('dash-total-profs', c.total);
+    set('dash-total-profs-perfil', c.total);
+    set('dash-profs-alocados', formatarDecimal1(c.pessoasAlocadas));
+    set('dash-profs-desalocados', formatarDecimal1(c.pessoasDisponiveis));
+    set('dash-horas-alocadas', formatarDecimal1(c.horasAlocadas));
+    set('dash-horas-disponiveis', formatarDecimal1(c.horasDisponiveis));
+    set('dash-percent-alocados', formatarDecimal1(c.pctAlocado));
+    set('dash-percent-desalocados', formatarDecimal1(c.pctDisponivel));
+    set('dash-ref-cards', visao ? `Referência: ${formatarReferencia(visao.referencia)}` : '');
+}
+
+// ===== RENDERIZAR TABELA DE PROFISSIONAIS DISPONÍVEIS =====
+function renderAvailableProfessionals() {
+    const tbody = document.getElementById('profissionais-disponiveis-table');
+    if (!tbody) return;
+
+    const mensagem = (texto, cor = 'text-gray-500') =>
+        `<tr><td colspan="9" class="px-6 py-8 text-center ${cor}">${_escapeHtml(texto)}</td></tr>`;
+
+    try {
+        if (!_visaoAtual) throw new Error('Visão de profissionais indisponível');
+
+        const filterNome = document.getElementById('disp-filter-nome')?.value || '';
+        const filterPerfil = document.getElementById('disp-filter-perfil')?.value || '';
+        const linhas = filtrarLinhas(_visaoAtual.linhas, filterNome, filterPerfil);
+        _linhasExibidas = linhas;
+
+        if (linhas.length === 0) {
+            const filtrosAtivos = filterNome.trim() !== '' || filterPerfil !== '';
+            tbody.innerHTML = mensagem(filtrosAtivos ? MSG_FILTRO_SEM_RESULTADO : MSG_SEM_DISPONIVEIS);
+            return;
+        }
+
+        const perfilBadges = {
+            'Desenvolvedor': 'bg-blue-100 text-blue-800',
+            'Designer':      'bg-pink-100 text-pink-800',
+            'PO':            'bg-orange-100 text-orange-800',
+            'QA':            'bg-green-100 text-green-800',
+            'Arquiteto':     'bg-purple-100 text-purple-800'
+        };
+
+        const renderRow = (l) => {
+            const corAtual = l.percentualAtual >= 100 ? 'text-red-600' : l.percentualAtual > 0 ? 'text-amber-600' : 'text-green-600';
+            const corDisp  = l.percentualDisponivel === 100 ? 'text-green-600' : l.percentualDisponivel > 0 ? 'text-amber-600' : 'text-red-600';
+            const aviso = l.aviso
+                ? ` <span class="cursor-help" data-aviso="concluido" title="${_escapeHtml(l.aviso)}">⚠️</span>`
+                : '';
+            return `
+        <tr class="border-b hover:bg-gray-50">
+            <td class="px-6 py-4 font-medium text-gray-900"><span data-col="nome">${_escapeHtml(l.nome)}</span>${aviso}</td>
+            <td class="px-6 py-4">
+                <span class="px-2 py-1 text-xs font-semibold rounded-full ${perfilBadges[l.perfil] || 'bg-gray-100 text-gray-800'}">
+                    ${_escapeHtml(l.perfil || '—')}
+                </span>
+            </td>
+            <td class="px-6 py-4 text-sm text-gray-500">${l.alocadoAte}</td>
+            <td class="px-6 py-4 text-sm text-center">
+                <span class="font-semibold ${corAtual}">${l.percentualAtual}%</span>
+            </td>
+            <td class="px-6 py-4 text-sm">
+                <span class="font-semibold ${l.disponivelAte === '∞' ? 'text-red-600' : 'text-gray-700'}">
+                    ${l.disponivelDe} — ${l.disponivelAte}
+                </span>
+            </td>
+            <td class="px-6 py-4 text-sm text-center">
+                <span class="font-semibold ${corDisp}">${l.percentualDisponivel}%</span>
+            </td>
+            <td class="px-6 py-4 text-sm text-gray-500">${l.proximaData}</td>
+            <td class="px-6 py-4 text-sm text-center">
+                <span class="${l.percentualProxima === '—' ? 'text-gray-400' : 'font-semibold text-gray-700'}">${l.percentualProxima}</span>
+            </td>
+            <td class="px-6 py-4 text-sm ${l.proximoProjeto === 'Sem alocação' ? 'text-red-600 italic' : 'text-gray-700'}">
+                ${_escapeHtml(l.proximoProjeto)}
+            </td>
+        </tr>`;
+        };
+
+        const agora = linhas.filter(l => l.isAvailableNow);
+        const emBreve = linhas.filter(l => !l.isAvailableNow);
+        let html = '';
+
+        if (agora.length > 0) {
+            html += `<tr class="bg-green-50"><td colspan="9" class="px-6 py-2 text-xs font-bold text-green-700 uppercase tracking-wider">Disponíveis Agora</td></tr>`;
+            html += agora.map(renderRow).join('');
+        }
+
+        if (emBreve.length > 0) {
+            html += `<tr class="bg-amber-50"><td colspan="9" class="px-6 py-2 text-xs font-bold text-amber-700 uppercase tracking-wider">Disponíveis em Breve</td></tr>`;
+            html += emBreve.map(renderRow).join('');
+        }
+
+        tbody.innerHTML = html;
+        console.log(`✅ ${agora.length} disponíveis agora, ${emBreve.length} em breve`);
+    } catch (e) {
+        console.error('❌ Erro ao montar a tabela de Profissionais Disponíveis:', e);
+        _linhasExibidas = [];
+        tbody.innerHTML = mensagem(MSG_ERRO_TABELA, 'text-red-600');
+    }
+}
+
+// ===== ATUALIZAR ALERTA DE DISPONIBILIDADE =====
+// Usa exatamente o mesmo número do card Disponíveis (pessoas-equivalentes).
+function updateAvailabilityAlert(visao) {
+    const alert = document.getElementById('availability-alert');
+    const alertText = document.getElementById('availability-alert-text');
+
+    if (!alert || !alertText) return;
+
+    const disponiveis = visao?.cards?.pessoasDisponiveis || 0;
+
+    if (disponiveis > 0) {
+        alert.classList.remove('hidden');
+        alertText.textContent = textoAlertaDisponibilidade(visao);
+    } else {
+        alert.classList.add('hidden');
+    }
+}
+
+/** Texto do alerta, com o mesmo valor exibido no card Disponíveis. */
+export function textoAlertaDisponibilidade(visao) {
+    const valor = formatarDecimal1(visao?.cards?.pessoasDisponiveis || 0);
+    return `${valor} profissional(is)-equivalente(s) disponível(is) para alocação em ${formatarReferencia(visao?.referencia)}.`;
+}
+
+/** Linhas (cabeçalho + dados) do Excel: mesmas colunas e profissionais da tabela. */
+export function linhasExportacao(linhas) {
+    return [
+        ['Nome', 'Perfil', 'Alocado até', '% Alocado', 'Disponível de - até', '% Disponível', 'Próxima Alocação', '% Próx. Alocação', 'Projeto'],
+        ...(linhas || []).map(l => [
+            l.nome,
+            l.perfil || '—',
+            l.alocadoAte,
+            `${l.percentualAtual}%`,
+            `${l.disponivelDe} — ${l.disponivelAte}`,
+            `${l.percentualDisponivel}%`,
+            l.proximaData,
+            l.percentualProxima,
+            l.proximoProjeto
+        ])
+    ];
+}
+
+// ===== EXPORTAR PROFISSIONAIS DISPONÍVEIS PARA EXCEL =====
+function exportAvailableProfessionals() {
+    if (!_linhasExibidas || _linhasExibidas.length === 0) {
+        showNotification('Nenhum dado para exportar', 'warning');
+        return;
+    }
+
+    const ws = XLSX.utils.aoa_to_sheet(linhasExportacao(_linhasExibidas));
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Disponíveis');
+
+    XLSX.writeFile(wb, `profissionais_disponiveis_${toISODateLocal(new Date())}.xlsx`);
+
+    console.log('✅ Excel exportado');
 }
 
 // ===== BREAKDOWN POR PERFIL =====
@@ -298,291 +594,6 @@ function updateProfileBreakdown() {
                 <span class="font-semibold ${perfilColors[perfil] || 'text-gray-600'}">${count}</span>
             </div>
         `).join('');
-}
-
-// ===== RENDERIZAR TABELA DE PROFISSIONAIS DISPONÍVEIS =====
-function renderAvailableProfessionals() {
-    const tbody = document.getElementById('profissionais-disponiveis-table');
-    if (!tbody) return;
-
-    const filterNome  = document.getElementById('disp-filter-nome')?.value.toLowerCase().trim() || '';
-    const filterPerfil = document.getElementById('disp-filter-perfil')?.value || '';
-
-    let profissionais = getProfissionais().filter(p => p.ativo !== 'Não');
-    if (filterNome)   profissionais = profissionais.filter(p => p.nome.toLowerCase().includes(filterNome));
-    if (filterPerfil) profissionais = profissionais.filter(p => p.perfil === filterPerfil);
-    const alocacoes = getAlocacoes();
-    const projetos = getProjetos();
-    const hoje = new Date();
-    hoje.setHours(0, 0, 0, 0);
-    const limite60dias = new Date(hoje);
-    limite60dias.setDate(hoje.getDate() + 60);
-
-    const disponivelAgoraData  = [];
-    const disponivelEmBreveData = [];
-
-    profissionais.forEach(prof => {
-        // Descartar alocações em projetos Concluídos
-        const alocacoesProf = alocacoes
-            .filter(a => {
-                if (a.profissionalId !== prof.id) return false;
-                const projeto = projetos.find(p => p.id === a.projetoId);
-                if (projeto?.status === 'Concluído') return false;
-                return true;
-            })
-            .sort((a, b) => new Date(a.dataInicio) - new Date(b.dataInicio));
-
-        // Última alocação (maior dataFim)
-        const ultimaAlocacao = alocacoesProf.length > 0
-            ? alocacoesProf.reduce((max, a) =>
-                new Date(a.dataFim) > new Date(max.dataFim) ? a : max)
-            : null;
-        const alocadoAte = ultimaAlocacao ? formatDate(ultimaAlocacao.dataFim) : '—';
-
-        // Alocações ativas hoje e % total alocado
-        const alocacoesAtivas = alocacoesProf.filter(a =>
-            new Date(a.dataInicio + 'T00:00:00') <= hoje &&
-            new Date(a.dataFim + 'T00:00:00') >= hoje
-        );
-        const percentualAtual = alocacoesAtivas.reduce((sum, a) => sum + (parseInt(a.percentual) || 0), 0);
-
-        // Helper: soma % de todas as alocações que começam em determinada data
-        const pctNaData = (dataInicio) => alocacoesProf
-            .filter(a => a.dataInicio === dataInicio)
-            .reduce((sum, a) => sum + (parseInt(a.percentual) || 0), 0);
-
-        if (percentualAtual < 100) {
-            // ── GRUPO A: Disponíveis Agora (0% ou parcialmente alocado) ──
-            const percentualDisponivel = 100 - percentualAtual;
-
-            // Próxima alocação futura (para exibir na coluna "Próxima Alocação")
-            const proximaAlocacao = alocacoesProf.find(a =>
-                new Date(a.dataInicio + 'T00:00:00') > hoje
-            ) || null;
-
-            // "Disponível até" = dia anterior à primeira data em que o % acumulado atinge 100%
-            // Agrupa alocações futuras por data de início e acumula %
-            const futurosPorData = {};
-            alocacoesProf
-                .filter(a => new Date(a.dataInicio + 'T00:00:00') > hoje)
-                .forEach(a => {
-                    futurosPorData[a.dataInicio] = (futurosPorData[a.dataInicio] || 0) + (parseInt(a.percentual) || 0);
-                });
-
-            let pctAcumulado = percentualAtual;
-            let disponivelAte = '∞';
-            for (const data of Object.keys(futurosPorData).sort()) {
-                pctAcumulado += futurosPorData[data];
-                if (pctAcumulado >= 100) {
-                    disponivelAte = formatDate(new Date(new Date(data + 'T00:00:00').getTime() - 86400000));
-                    break;
-                }
-            }
-
-            const percentualProxima = proximaAlocacao
-                ? pctNaData(proximaAlocacao.dataInicio) + '%'
-                : '—';
-
-            const proximaData    = proximaAlocacao ? formatDate(proximaAlocacao.dataInicio) : '—';
-            const proximoProjeto = proximaAlocacao
-                ? (projetos.find(p => p.id === proximaAlocacao.projetoId)?.nome || 'Projeto Desconhecido')
-                : 'Sem alocação';
-
-            disponivelAgoraData.push({
-                nome: prof.nome,
-                perfil: prof.perfil || '—',
-                alocadoAte,
-                percentualAtual: percentualAtual + '%',
-                disponivelDe: formatDate(hoje),
-                disponivelAte,
-                percentualDisponivel: percentualDisponivel + '%',
-                proximaData,
-                percentualProxima,
-                proximoProjeto,
-                isAvailableNow: true
-            });
-        } else {
-            // ── GRUPO B: 100% alocado agora — verificar se libera em ≤ 60 dias ──
-            if (alocacoesAtivas.length === 0) return;
-
-            const fimBlocoAtivo = alocacoesAtivas
-                .reduce((max, a) => new Date(a.dataFim) > new Date(max.dataFim) ? a : max);
-            const dataFimBloco   = new Date(fimBlocoAtivo.dataFim + 'T00:00:00');
-            const disponivelDeDate = new Date(dataFimBloco.getTime() + 86400000);
-
-            if (disponivelDeDate > limite60dias) return;
-
-            // Próxima alocação após o fim do bloco ativo
-            const proximaAlocacao = alocacoesProf.find(a =>
-                new Date(a.dataInicio + 'T00:00:00') > dataFimBloco
-            ) || null;
-
-            // Sem gap real: próxima começa no mesmo dia ou antes da disponibilidade
-            if (proximaAlocacao) {
-                const proximaDataInicio = new Date(proximaAlocacao.dataInicio + 'T00:00:00');
-                if (proximaDataInicio <= disponivelDeDate) return;
-            }
-
-            const disponivelAte = proximaAlocacao
-                ? formatDate(new Date(new Date(proximaAlocacao.dataInicio + 'T00:00:00').getTime() - 86400000))
-                : '∞';
-
-            const percentualProxima = proximaAlocacao
-                ? pctNaData(proximaAlocacao.dataInicio) + '%'
-                : '—';
-
-            const proximaData    = proximaAlocacao ? formatDate(proximaAlocacao.dataInicio) : '—';
-            const proximoProjeto = proximaAlocacao
-                ? (projetos.find(p => p.id === proximaAlocacao.projetoId)?.nome || 'Projeto Desconhecido')
-                : 'Sem alocação';
-
-            disponivelEmBreveData.push({
-                nome: prof.nome,
-                perfil: prof.perfil || '—',
-                alocadoAte,
-                percentualAtual: '100%',
-                disponivelDe: formatDate(disponivelDeDate),
-                disponivelAte,
-                percentualDisponivel: '100%',
-                proximaData,
-                percentualProxima,
-                proximoProjeto,
-                isAvailableNow: false
-            });
-        }
-    });
-
-    disponivelAgoraData.sort((a, b)   => a.nome.localeCompare(b.nome));
-    disponivelEmBreveData.sort((a, b) => a.nome.localeCompare(b.nome));
-
-    const disponiveisData = [...disponivelAgoraData, ...disponivelEmBreveData];
-
-    updateAvailabilityAlert(disponiveisData);
-
-    if (disponiveisData.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="9" class="px-6 py-8 text-center text-gray-500">Nenhum profissional disponível no momento</td></tr>';
-        return;
-    }
-
-    const perfilBadges = {
-        'Desenvolvedor': 'bg-blue-100 text-blue-800',
-        'Designer':      'bg-pink-100 text-pink-800',
-        'PO':            'bg-orange-100 text-orange-800',
-        'QA':            'bg-green-100 text-green-800',
-        'Arquiteto':     'bg-purple-100 text-purple-800'
-    };
-
-    const renderRow = (prof) => {
-        const pctAtualNum = parseInt(prof.percentualAtual) || 0;
-        const pctDispNum  = parseInt(prof.percentualDisponivel) || 0;
-        const corAtual    = pctAtualNum >= 100 ? 'text-red-600' : pctAtualNum > 0 ? 'text-amber-600' : 'text-green-600';
-        const corDisp     = pctDispNum === 100 ? 'text-green-600' : pctDispNum > 0 ? 'text-amber-600' : 'text-red-600';
-        return `
-        <tr class="border-b hover:bg-gray-50">
-            <td class="px-6 py-4 font-medium text-gray-900">${prof.nome}</td>
-            <td class="px-6 py-4">
-                <span class="px-2 py-1 text-xs font-semibold rounded-full ${perfilBadges[prof.perfil] || 'bg-gray-100 text-gray-800'}">
-                    ${prof.perfil}
-                </span>
-            </td>
-            <td class="px-6 py-4 text-sm text-gray-500">${prof.alocadoAte}</td>
-            <td class="px-6 py-4 text-sm text-center">
-                <span class="font-semibold ${corAtual}">${prof.percentualAtual}</span>
-            </td>
-            <td class="px-6 py-4 text-sm">
-                <span class="font-semibold ${prof.disponivelAte === '∞' ? 'text-red-600' : 'text-gray-700'}">
-                    ${prof.disponivelDe} — ${prof.disponivelAte}
-                </span>
-            </td>
-            <td class="px-6 py-4 text-sm text-center">
-                <span class="font-semibold ${corDisp}">${prof.percentualDisponivel}</span>
-            </td>
-            <td class="px-6 py-4 text-sm text-gray-500">${prof.proximaData}</td>
-            <td class="px-6 py-4 text-sm text-center">
-                <span class="${prof.percentualProxima === '—' ? 'text-gray-400' : 'font-semibold text-gray-700'}">${prof.percentualProxima}</span>
-            </td>
-            <td class="px-6 py-4 text-sm ${prof.proximoProjeto === 'Sem alocação' ? 'text-red-600 italic' : 'text-gray-700'}">
-                ${prof.proximoProjeto}
-            </td>
-        </tr>`;
-    };
-
-    let html = '';
-
-    if (disponivelAgoraData.length > 0) {
-        html += `<tr class="bg-green-50"><td colspan="9" class="px-6 py-2 text-xs font-bold text-green-700 uppercase tracking-wider">Disponíveis Agora</td></tr>`;
-        html += disponivelAgoraData.map(renderRow).join('');
-    }
-
-    if (disponivelEmBreveData.length > 0) {
-        html += `<tr class="bg-amber-50"><td colspan="9" class="px-6 py-2 text-xs font-bold text-amber-700 uppercase tracking-wider">Disponíveis em Breve</td></tr>`;
-        html += disponivelEmBreveData.map(renderRow).join('');
-    }
-
-    tbody.innerHTML = html;
-
-    console.log(`✅ ${disponivelAgoraData.length} disponíveis agora, ${disponivelEmBreveData.length} em breve`);
-}
-
-// ===== ATUALIZAR ALERTA DE DISPONIBILIDADE =====
-function updateAvailabilityAlert(disponiveisData) {
-    const alert = document.getElementById('availability-alert');
-    const alertText = document.getElementById('availability-alert-text');
-    
-    if (!alert || !alertText) return;
-    
-    const disponiveisAgora = disponiveisData.filter(p => p.isAvailableNow).length;
-    
-    if (disponiveisAgora > 0) {
-        alert.classList.remove('hidden');
-        alertText.textContent = `${disponiveisAgora} profissiona${disponiveisAgora > 1 ? 'is' : 'l'} ${disponiveisAgora > 1 ? 'estão' : 'está'} disponível${disponiveisAgora > 1 ? 'is' : ''} para alocação imediata.`;
-    } else {
-        alert.classList.add('hidden');
-    }
-}
-
-// ===== EXPORTAR PROFISSIONAIS DISPONÍVEIS PARA EXCEL =====
-function exportAvailableProfessionals() {
-    const tbody = document.getElementById('profissionais-disponiveis-table');
-    if (!tbody || tbody.rows.length === 0) {
-        alert('Nenhum dado para exportar');
-        return;
-    }
-    
-    // Preparar dados
-    const data = [
-        ['Nome', 'Perfil', 'Alocado até', '% Alocado', 'Disponível de - até', '% Disponível', 'Próxima Alocação', '% Próx. Alocação', 'Projeto']
-    ];
-
-    Array.from(tbody.rows).forEach(row => {
-        const cells = row.cells;
-        // Pular linhas de separador de grupo (colspan=9)
-        if (cells.length === 1) return;
-        if (cells.length >= 9) {
-            data.push([
-                cells[0].textContent.trim(),
-                cells[1].textContent.trim(),
-                cells[2].textContent.trim(),
-                cells[3].textContent.trim(),
-                cells[4].textContent.trim(),
-                cells[5].textContent.trim(),
-                cells[6].textContent.trim(),
-                cells[7].textContent.trim(),
-                cells[8].textContent.trim()
-            ]);
-        }
-    });
-    
-    // Criar workbook
-    const ws = XLSX.utils.aoa_to_sheet(data);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Disponíveis');
-    
-    // Download
-    const hoje = new Date().toISOString().split('T')[0];
-    XLSX.writeFile(wb, `profissionais_disponiveis_${hoje}.xlsx`);
-    
-    console.log('✅ Excel exportado');
 }
 
 // ===== POPULAR FILTROS DO DASHBOARD =====
