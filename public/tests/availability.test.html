@@ -333,6 +333,55 @@
     });
 
     // ════════════════════════════════════════════════════════════════════════
+    // Cenário 12 — Parâmetro incluirPassado (#35440 / RN-004)
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Cenário 12 — prepararDados com incluirPassado (#35440 / RN-004)');
+
+    await test('incluirPassado omitido: alocação com fim < hoje continua descartada (D1)', () => {
+      const { value } = captureWarn(() => Av.prepararDados({
+        profissionais: [prof('p1', 'Ana')],
+        alocacoes: [aloc('a1', 'p1', 'pr1', '2026-12-01', '2026-12-10', 100)],
+        projetos: PROJ, hoje: HOJE
+      }));
+      assertEqual(value.profissionais[0].alocacoes.length, 0);
+      assertEqual(value.inconsistencias.length, 0);
+    });
+
+    await test('incluirPassado: true → alocação com fim < hoje fica em prof.alocacoes', () => {
+      const { value } = captureWarn(() => Av.prepararDados({
+        profissionais: [prof('p1', 'Ana')],
+        alocacoes: [aloc('a1', 'p1', 'pr1', '2026-12-01', '2026-12-10', 100)],
+        projetos: PROJ, hoje: HOJE, incluirPassado: true
+      }));
+      const p = value.profissionais[0];
+      assertEqual(p.alocacoes.length, 1);
+      assertEqual(p.alocacoes[0].id, 'a1');
+      assertEqual(p.alocacoes[0].projetoNome, 'Projeto Alpha');
+      assertEqual(iso(p.alocacoes[0].inicio), '2026-12-01');
+      assertEqual(iso(p.alocacoes[0].fim), '2026-12-10');
+      assertEqual(p.alocacoes[0].percentual, 100);
+      assertEqual(value.inconsistencias.length, 0);
+    });
+
+    await test('incluirPassado: true + projeto Concluído no passado → vai para inconsistencias, não para alocacoes (D1.1)', () => {
+      const { value } = captureWarn(() => Av.prepararDados({
+        profissionais: [prof('p1', 'Ana')],
+        alocacoes: [aloc('a1', 'p1', 'pr9', '2026-01-01', '2026-06-30', 100)],
+        projetos: PROJ, hoje: HOJE, incluirPassado: true
+      }));
+      const p = value.profissionais[0];
+      assertEqual(p.alocacoes.length, 0);
+      assertEqual(p.inconsistencias.length, 1);
+      assertEqual(value.inconsistencias.length, 1);
+      const inc = value.inconsistencias[0];
+      assertEqual(inc.profissionalId, 'p1');
+      assertEqual(inc.projetoId, 'pr9');
+      assertEqual(inc.projetoNome, 'Projeto Antigo');
+      assertEqual(inc.dataInicio, '2026-01-01');
+      assertEqual(inc.dataFim, '2026-06-30');
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
     // Cenário 8 — Cards no fim de semana ou feriado (D8/D9)
     // ════════════════════════════════════════════════════════════════════════
     suite('Cenário 8 — Data de referência dos cards (D8/D9)');

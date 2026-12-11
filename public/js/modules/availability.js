@@ -8,8 +8,12 @@
 //
 // Decisões do PO aplicadas:
 // - D1   Disponibilidade é sempre de hoje em diante (início da janela = max(De, hoje)).
-// - D1.1 Alocação de hoje em diante em projeto "Concluído": ignorada no cálculo e
-//        devolvida em `inconsistencias` para as telas sinalizarem.
+//        Exceção opt-in (#35440 / RN-004, DV4): `prepararDados({ incluirPassado: true })`
+//        mantém alocações com fim < hoje — usado pela Visão de Capacidade, que exibe
+//        também os dias passados do período. Padrão `false` (Dashboard e Busca, RN-011).
+// - D1.1 Alocação em projeto "Concluído" (de hoje em diante; também as passadas com
+//        `incluirPassado`): ignorada no cálculo e devolvida em `inconsistencias`
+//        para as telas sinalizarem.
 // - D2/D3 Parcial conta proporcionalmente (50% = 0,5 alocado + 0,5 disponível).
 // - D4   Sobrealocação: % do dia sem limite para exibição; na capacidade, máx. 100%/dia.
 // - D5/D6 Próxima disponibilidade e "Disponível até" calculadas dia útil a dia útil.
@@ -97,11 +101,15 @@ function _sobrepoe(inc, janela) {
  * @param {Array}  dados.projetos       registros de Projetos
  * @param {Date|string} [dados.hoje]    data de hoje (default: new Date())
  * @param {boolean} [dados.incluirInativos=false] inclui profissionais com ativo === 'Não'
+ * @param {boolean} [dados.incluirPassado=false] mantém alocações que terminam antes de hoje
+ *   (desliga o descarte D1). Usado pela Visão de Capacidade (#35440 / RN-004); a regra D1.1
+ *   continua valendo: alocação passada em projeto Concluído vai para `inconsistencias`.
  * @returns {{ profissionais: Array, inconsistencias: Array }}
  *   profissionais: cópias rasas com `alocacoes: [{ id, projetoId, projetoNome, inicio, fim, percentual }]`
- *   e `inconsistencias` (D1.1) próprias. Alocações que terminam antes de hoje são descartadas (D1).
+ *   e `inconsistencias` (D1.1) próprias. Por padrão, alocações que terminam antes de hoje são
+ *   descartadas (D1); com `incluirPassado: true` elas são mantidas.
  */
-export function prepararDados({ profissionais = [], alocacoes = [], projetos = [], hoje, incluirInativos = false } = {}) {
+export function prepararDados({ profissionais = [], alocacoes = [], projetos = [], hoje, incluirInativos = false, incluirPassado = false } = {}) {
     const ref = _hoje(hoje);
     const resultado = { profissionais: [], inconsistencias: [] };
 
@@ -141,7 +149,7 @@ export function prepararDados({ profissionais = [], alocacoes = [], projetos = [
             const percentual = _percentualValido(a.percentual);
             if (percentual === null) { _warn('Alocação com percentual não numérico ignorada', a.id); continue; }
 
-            if (fim < ref) continue; // D1: passado não conta
+            if (!incluirPassado && fim < ref) continue; // D1: passado não conta (salvo incluirPassado)
 
             const projeto = projetosPorId.get(a.projetoId);
             const projetoNome = projeto?.nome || '';

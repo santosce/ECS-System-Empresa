@@ -1,0 +1,485 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <title>QA — Gráfico de Capacidade: regra única T1–T9 + barras, ordenação, tooltip e filtro (#35440)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: monospace; background: #0f172a; color: #e2e8f0; padding: 24px; }
+    h1 { color: #7c3aed; margin-bottom: 24px; font-size: 1.4rem; }
+    h2 { color: #94a3b8; margin: 20px 0 8px; font-size: 0.85rem; text-transform: uppercase; letter-spacing: 1px; }
+    .suite { background: #1e293b; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+    .test { padding: 6px 10px; border-radius: 4px; margin: 4px 0; font-size: 0.9rem; display: flex; align-items: flex-start; gap: 10px; }
+    .pass { background: #14532d22; border-left: 3px solid #22c55e; }
+    .fail { background: #7f1d1d22; border-left: 3px solid #ef4444; }
+    .icon { font-size: 1rem; flex-shrink: 0; }
+    .msg  { flex: 1; }
+    .detail { font-size: 0.8rem; color: #f87171; margin-top: 2px; }
+    #summary { position: sticky; top: 0; background: #0f172a; padding: 12px 0 16px; display: flex; gap: 24px; font-size: 0.9rem; }
+    .s-pass { color: #22c55e; } .s-fail { color: #ef4444; }
+    #loading { color: #64748b; margin-top: 12px; }
+  </style>
+</head>
+<body>
+  <h1>🧪 QA — Gráfico de Capacidade (#35440: cenários T1–T9 + barras, ordenação, tooltip, filtro Profissional)</h1>
+  <div id="summary"></div>
+  <div id="loading">⏳ Carregando testes...</div>
+  <div id="results"></div>
+
+  <script type="importmap">
+  {
+    "imports": {
+      "/js/config/firebase-config.js":   "/tests/mocks/firebase-config.mock.js",
+      "/js/state/app-state.js":          "/tests/mocks/app-state.mock.js",
+      "/js/core/utils.js":               "/tests/mocks/utils.mock.js",
+      "/js/core/navigation.js":          "/tests/mocks/navigation.mock.js",
+      "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js": "/tests/mocks/firestore.mock.js"
+    }
+  }
+  </script>
+
+  <script type="module">
+    // ── Mini framework (mesmo padrão de us4-consistencia.test.html) ─────────
+    const results = [];
+    let currentSuite = 'Geral';
+    function suite(name) { currentSuite = name; }
+    async function test(name, fn) {
+      try { await fn(); results.push({ suite: currentSuite, name, ok: true }); }
+      catch (e) { results.push({ suite: currentSuite, name, ok: false, error: e.message }); }
+    }
+    function assert(c, msg = 'Assertion falhou') { if (!c) throw new Error(msg); }
+    function assertEqual(a, b, msg) {
+      if (a !== b) throw new Error((msg ? msg + ' — ' : '') + `esperado ${JSON.stringify(b)}, recebido ${JSON.stringify(a)}`);
+    }
+    function makeDOM(html) { const el = document.createElement('div'); el.innerHTML = html; document.body.appendChild(el); return el; }
+    function cleanup(el) { el?.remove(); }
+
+    // ── Relógio simulado: hoje = sex 11/12/2026 ─────────────────────────────
+    const RealDate = Date;
+    const _agora = new RealDate(2026, 11, 11, 10, 0, 0);
+    class FakeDate extends RealDate {
+      constructor(...args) { if (args.length === 0) super(_agora.getTime()); else super(...args); }
+      static now() { return _agora.getTime(); }
+    }
+    globalThis.Date = FakeDate;
+
+    // ── Captura de console.warn (T9 / RN-010) ───────────────────────────────
+    const warns = [];
+    const realWarn = console.warn;
+    console.warn = (...a) => { warns.push(a.join(' ')); };
+
+    // ── Stub do Chart.js: captura a config passada ao construtor ────────────
+    let ultimoChart = null;
+    globalThis.Chart = class { constructor(ctx, config) { this.config = config; ultimoChart = this; } destroy() {} };
+
+    const State = await import('/js/state/app-state.js');
+    const C = await import('/js/modules/capacity-chart.js');
+
+    // ════════════════════════════════════════════════════════════════════════
+    // CENÁRIOS DO DOC §10 (T1–T9) — cada um com massa própria e isolada
+    // Dezembro/2026: 23 dias de semana − Natal (sex 25/12) = 22 dias úteis.
+    // ════════════════════════════════════════════════════════════════════════
+    const HOJE_T = '2026-12-11';
+    const mkAloc = (id, profissionalId, projetoId, dataInicio, dataFim, percentual) =>
+      ({ id, profissionalId, projetoId, dataInicio, dataFim, percentual });
+    const PROJ_T = [
+      { id: 'pa', nome: 'Andamento', status: 'Em Andamento' },
+      { id: 'pb', nome: 'Outro',     status: 'Em Andamento' },
+      { id: 'pc', nome: 'Fechado',   status: 'Concluído' }
+    ];
+    const um = (alocacoes, prof = { id: 'x1', nome: 'Xavier', ativo: 'Sim' }, periodo = 'current') => {
+      const r = C.calculateProfessionalCapacity({ profissionais: [prof], alocacoes, projetos: PROJ_T, periodo, hoje: HOJE_T });
+      assertEqual(r.length, 1, 'quantidade de profissionais');
+      return r[0];
+    };
+    const ymd = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    const meiaNoite = d => d.getHours() === 0 && d.getMinutes() === 0 && d.getSeconds() === 0 && d.getMilliseconds() === 0;
+
+    // ────────────────────────────────────────────────────────────────────────
+    suite('T1 — C1 Feriado (DV1): 100% em 01–31/12/2026');
+    // ────────────────────────────────────────────────────────────────────────
+    await test('allocation = 100 (22 dias úteis, Natal excluído; antes 96)', () => {
+      const r = um([mkAloc('t1', 'x1', 'pa', '2026-12-01', '2026-12-31', 100)]);
+      assertEqual(r.allocation, 100); assertEqual(r.overallocated, false); assertEqual(r.deviation, 0);
+    });
+    await test('100% só em 25/12 (feriado) não aloca nada', () => {
+      assertEqual(um([mkAloc('t1b', 'x1', 'pa', '2026-12-25', '2026-12-25', 100)]).allocation, 0);
+    });
+
+    // ────────────────────────────────────────────────────────────────────────
+    suite('T2 — C2 Projeto Concluído (DV2): 50% Em Andamento + 50% Concluído');
+    // ────────────────────────────────────────────────────────────────────────
+    await test('allocation = 50 (alocação do projeto Concluído ignorada)', () => {
+      const r = um([
+        mkAloc('t2a', 'x1', 'pa', '2026-12-01', '2026-12-31', 50),
+        mkAloc('t2b', 'x1', 'pc', '2026-12-01', '2026-12-31', 50)
+      ]);
+      assertEqual(r.allocation, 50); assertEqual(r.peak, 50); assertEqual(r.overallocated, false);
+    });
+
+    // ────────────────────────────────────────────────────────────────────────
+    suite('T3 — C3 Profissional sem `ativo` (DV3)');
+    // ────────────────────────────────────────────────────────────────────────
+    const PROFS_T3 = [
+      { id: 's1', nome: 'Sem Campo' },
+      { id: 's2', nome: 'Inativo',   ativo: 'Não' },
+      { id: 's3', nome: 'Ativo Sim', ativo: 'Sim' }
+    ];
+    const ALOCS_T3 = [
+      mkAloc('t3a', 's1', 'pa', '2026-12-01', '2026-12-31', 40),
+      mkAloc('t3b', 's2', 'pa', '2026-12-01', '2026-12-31', 40),
+      mkAloc('t3c', 's3', 'pa', '2026-12-01', '2026-12-31', 40)
+    ];
+    await test('calculateProfessionalCapacity: sem `ativo` aparece; `ativo: "Não"` não aparece', () => {
+      const r = C.calculateProfessionalCapacity({ profissionais: PROFS_T3, alocacoes: ALOCS_T3, projetos: PROJ_T, periodo: 'current', hoje: HOJE_T });
+      assertEqual(r.map(x => x.id).sort().join(','), 's1,s3');
+      assertEqual(r.find(x => x.id === 's1').allocation, 40);
+    });
+    await test('populateCapacityFilters: <select> com o sem `ativo` e sem o `ativo: "Não"`', () => {
+      const el = makeDOM('<select id="capacity-professional-filter"></select>');
+      try {
+        State.setMockData({ profissionais: PROFS_T3, alocacoes: ALOCS_T3, projetos: PROJ_T });
+        C.populateCapacityFilters();
+        const vals = [...document.getElementById('capacity-professional-filter').options].map(o => o.value);
+        assertEqual(vals.join(','), 'all,s3,s1', 'opções (Todos + ordem alfabética)');
+        assert(!vals.includes('s2'), 'inativo no <select>');
+      } finally { cleanup(el); }
+    });
+    await test('filtro por profissionalId devolve só o profissional sem `ativo`', () => {
+      const r = C.calculateProfessionalCapacity({ profissionais: PROFS_T3, alocacoes: ALOCS_T3, projetos: PROJ_T, periodo: 'current', profissionalId: 's1', hoje: HOJE_T });
+      assertEqual(r.map(x => x.id).join(','), 's1');
+    });
+
+    // ────────────────────────────────────────────────────────────────────────
+    suite('T4 — C4 Sobrealocação parcial (DV5): 150% em 01–15/12 + 50% em 16–31/12');
+    // ────────────────────────────────────────────────────────────────────────
+    const T4 = um([
+      mkAloc('t4a', 'x1', 'pa', '2026-12-01', '2026-12-15', 100),
+      mkAloc('t4b', 'x1', 'pb', '2026-12-01', '2026-12-15', 50),
+      mkAloc('t4c', 'x1', 'pb', '2026-12-16', '2026-12-31', 50)
+    ]);
+    await test('allocation 75, peak 150, overallocated true, deviation +50', () => {
+      assertEqual(T4.allocation, 75); assertEqual(T4.peak, 150);
+      assertEqual(T4.overallocated, true); assertEqual(T4.deviation, 50);
+    });
+    await test('barra vermelha = 50 e azul = 75', () => {
+      const s = C.buildCapacitySeries([T4]);
+      assertEqual(s.baseAllocation[0], 75); assertEqual(s.overAllocation[0], 50);
+    });
+
+    // ────────────────────────────────────────────────────────────────────────
+    suite('T5 — C5 Percentual decimal (DV6): "50.5" no mês inteiro');
+    // ────────────────────────────────────────────────────────────────────────
+    await test('allocation = 50,5', () => {
+      const r = um([mkAloc('t5', 'x1', 'pa', '2026-12-01', '2026-12-31', '50.5')]);
+      assertEqual(r.allocation, 50.5); assertEqual(r.deviation, -49.5);
+    });
+
+    // ────────────────────────────────────────────────────────────────────────
+    suite('T6 — C6 Alocação já terminada no mês atual (DV4): 100% em 01–10/12, hoje 11/12');
+    // ────────────────────────────────────────────────────────────────────────
+    const ALOC_T6 = [mkAloc('t6', 'x1', 'pa', '2026-12-01', '2026-12-10', 100)];
+    await test('allocation = 36,4 (8 ÷ 22 dias úteis) — não 0', () => {
+      assertEqual(um(ALOC_T6).allocation, 36.4);
+    });
+    await test('sem `hoje` explícito (relógio FakeDate 11/12/2026) dá o mesmo 36,4', () => {
+      const r = C.calculateProfessionalCapacity({ profissionais: [{ id: 'x1', nome: 'Xavier' }], alocacoes: ALOC_T6, projetos: PROJ_T, periodo: 'current' });
+      assertEqual(r[0].allocation, 36.4);
+    });
+    await test('renderCapacityChart (stub Chart): barra azul 36,4 para a alocação passada', () => {
+      const el = makeDOM(`
+        <select id="capacity-period-filter"><option value="current" selected>current</option></select>
+        <select id="capacity-sort-filter"><option value="name" selected>name</option></select>
+        <select id="capacity-professional-filter"><option value="all" selected>Todos</option></select>
+        <div id="capacity-chart-wrapper"><canvas id="capacity-chart-canvas"></canvas></div>`);
+      try {
+        State.setMockData({ profissionais: [{ id: 'x1', nome: 'Xavier' }], alocacoes: ALOC_T6, projetos: PROJ_T });
+        ultimoChart = null;
+        C.renderCapacityChart();
+        assert(ultimoChart, 'Chart não instanciado');
+        assertEqual(ultimoChart.config.data.labels.join('|'), 'Xavier');
+        assertEqual(ultimoChart.config.data.datasets[0].data[0], 36.4);
+        assertEqual(ultimoChart.config.data.datasets[1].data[0], 0);
+      } finally { cleanup(el); }
+    });
+    await test('período `next` não conta a alocação de dezembro (allocation 0)', () => {
+      assertEqual(um(ALOC_T6, undefined, 'next').allocation, 0);
+    });
+
+    // ────────────────────────────────────────────────────────────────────────
+    suite('T7 — Janela do período (hoje 11/12/2026, 00:00 local)');
+    // ────────────────────────────────────────────────────────────────────────
+    const casosJanela = [
+      ['current', '2026-12-01', '2026-12-31'],
+      ['next',    '2027-01-01', '2027-01-31'],
+      ['quarter', '2027-01-01', '2027-03-31']
+    ];
+    for (const [periodo, ini, fim] of casosJanela) {
+      await test(`${periodo}: ${ini} a ${fim}, 00:00 local, vazia=false`, () => {
+        const j = C.buildCapacityWindow(periodo, HOJE_T);
+        assertEqual(ymd(j.inicio), ini); assertEqual(ymd(j.fim), fim);
+        assert(meiaNoite(j.inicio) && meiaNoite(j.fim), 'datas não estão em 00:00 local');
+        assertEqual(j.vazia, false);
+      });
+    }
+    await test('sem argumento `hoje` usa o relógio (FakeDate) → current = dezembro/2026', () => {
+      const j = C.buildCapacityWindow('current');
+      assertEqual(`${ymd(j.inicio)}|${ymd(j.fim)}`, '2026-12-01|2026-12-31');
+    });
+
+    // ────────────────────────────────────────────────────────────────────────
+    suite('T8 — Ordenações (conjunto misto: sobre, ideal, sub)');
+    // ────────────────────────────────────────────────────────────────────────
+    const PROFS_T8 = [
+      { id: 'o1', nome: 'Mauro Sobre', ativo: 'Sim' },  // 120% o mês todo → peak 120, deviation +20
+      { id: 'o2', nome: 'Lia Ideal',   ativo: 'Sim' },  // 95% → deviation -5
+      { id: 'o3', nome: 'Nina Sub',    ativo: 'Sim' },  // 30% → deviation -70
+      { id: 'o4', nome: 'Abel Pico' }                   // 200% em 01–04/12 → peak 200, deviation +100
+    ];
+    const ALOCS_T8 = [
+      mkAloc('t8a', 'o1', 'pa', '2026-12-01', '2026-12-31', 70),
+      mkAloc('t8b', 'o1', 'pb', '2026-12-01', '2026-12-31', 50),
+      mkAloc('t8c', 'o2', 'pa', '2026-12-01', '2026-12-31', 95),
+      mkAloc('t8d', 'o3', 'pa', '2026-12-01', '2026-12-31', 30),
+      mkAloc('t8e', 'o4', 'pa', '2026-12-01', '2026-12-04', 100),
+      mkAloc('t8f', 'o4', 'pb', '2026-12-01', '2026-12-04', 100)
+    ];
+    const D8 = C.calculateProfessionalCapacity({ profissionais: PROFS_T8, alocacoes: ALOCS_T8, projetos: PROJ_T, periodo: 'current', hoje: HOJE_T });
+    const nm = arr => arr.map(x => x.name).join('|');
+    await test('deviations calculados: Abel +100, Mauro +20, Lia -5, Nina -70', () => {
+      const dev = id => D8.find(x => x.id === id).deviation;
+      assertEqual(dev('o4'), 100); assertEqual(dev('o1'), 20); assertEqual(dev('o2'), -5); assertEqual(dev('o3'), -70);
+    });
+    await test('overallocation: sobrealocados primeiro (Abel, Mauro, Lia, Nina)', () => {
+      assertEqual(nm(C.sortCapacityData(D8, 'overallocation')), 'Abel Pico|Mauro Sobre|Lia Ideal|Nina Sub');
+    });
+    await test('underallocation: menor deviation primeiro (Nina, Lia, Mauro, Abel)', () => {
+      assertEqual(nm(C.sortCapacityData(D8, 'underallocation')), 'Nina Sub|Lia Ideal|Mauro Sobre|Abel Pico');
+    });
+    await test('name: alfabético (Abel, Lia, Mauro, Nina)', () => {
+      assertEqual(nm(C.sortCapacityData(D8, 'name')), 'Abel Pico|Lia Ideal|Mauro Sobre|Nina Sub');
+    });
+
+    // ────────────────────────────────────────────────────────────────────────
+    suite('T9 — Robustez (RN-010): percentual "abc", data inválida, sem nome');
+    // ────────────────────────────────────────────────────────────────────────
+    const PROFS_T9 = [
+      { id: 'r1', nome: 'Rita Robusta', ativo: 'Sim' },
+      { id: 'r2', nome: '',  ativo: 'Sim' },
+      { id: 'r3',            ativo: 'Sim' }
+    ];
+    const ALOCS_T9 = [
+      mkAloc('t9ok',  'r1', 'pa', '2026-12-01', '2026-12-31', 40),
+      mkAloc('t9abc', 'r1', 'pa', '2026-12-01', '2026-12-31', 'abc'),
+      mkAloc('t9dt',  'r1', 'pa', '2026-13-45', '2026-12-31', 30),
+      mkAloc('t9dt2', 'r1', 'pa', '01/12/2026', '2026-12-31', 30),
+      mkAloc('t9nm',  'r2', 'pa', '2026-12-01', '2026-12-31', 50)
+    ];
+    let R9 = null, erro9 = null;
+    warns.length = 0;
+    try { R9 = C.calculateProfessionalCapacity({ profissionais: PROFS_T9, alocacoes: ALOCS_T9, projetos: PROJ_T, periodo: 'current', hoje: HOJE_T }); }
+    catch (e) { erro9 = e; }
+    const warns9 = [...warns];
+    await test('calculateProfessionalCapacity não lança exceção', () => {
+      assert(!erro9, `exceção: ${erro9?.message}`);
+    });
+    await test('registros inválidos ignorados: só Rita, com 40% (só a alocação válida)', () => {
+      assertEqual(R9.map(x => x.id).join(','), 'r1');
+      assertEqual(R9[0].allocation, 40);
+    });
+    await test('console.warn emitido para percentual, data inválida e profissional sem nome', () => {
+      assert(warns9.some(w => w.includes('percentual') && w.includes('t9abc')), 'sem warn de percentual "abc"');
+      assert(warns9.some(w => w.includes('data') && w.includes('t9dt')), 'sem warn de data inválida (t9dt)');
+      assert(warns9.some(w => w.includes('data') && w.includes('t9dt2')), 'sem warn de data inválida (t9dt2)');
+      assert(warns9.some(w => w.includes('sem nome') && w.includes('r2')), 'sem warn do profissional sem nome (r2)');
+      assert(warns9.some(w => w.includes('sem nome') && w.includes('r3')), 'sem warn do profissional sem nome (r3)');
+    });
+    await test('renderCapacityChart e populateCapacityFilters com a mesma massa: sem exceção', () => {
+      const el = makeDOM(`
+        <select id="capacity-period-filter"><option value="current" selected>current</option></select>
+        <select id="capacity-sort-filter"><option value="name" selected>name</option></select>
+        <select id="capacity-professional-filter"><option value="all" selected>Todos</option></select>
+        <div id="capacity-chart-wrapper"><canvas id="capacity-chart-canvas"></canvas></div>`);
+      try {
+        State.setMockData({ profissionais: PROFS_T9, alocacoes: ALOCS_T9, projetos: PROJ_T });
+        ultimoChart = null;
+        C.renderCapacityChart();
+        assertEqual(ultimoChart.config.data.labels.join('|'), 'Rita Robusta');
+        C.populateCapacityFilters();
+        const vals = [...document.getElementById('capacity-professional-filter').options].map(o => o.value);
+        assertEqual(vals.join(','), 'all,r1');
+      } finally { cleanup(el); }
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
+    // MASSA (dezembro/2026: 22 dias úteis — 01–15 = 11, 16–31 = 11; Natal 25/12)
+    // ════════════════════════════════════════════════════════════════════════
+    const HOJE = '2026-12-11';
+    const aloc = (id, profissionalId, projetoId, dataInicio, dataFim, percentual) =>
+      ({ id, profissionalId, projetoId, dataInicio, dataFim, percentual });
+    const PROJETOS = [
+      { id: 'pr1', nome: 'Alpha', status: 'Em Andamento' },
+      { id: 'pr2', nome: 'Beta',  status: 'Em Andamento' },
+      { id: 'pr9', nome: 'Encerrado', status: 'Concluído' }
+    ];
+    const PROFISSIONAIS = [
+      { id: 'p1', nome: 'Carla Quatro',  ativo: 'Sim' },            // Cenário 4: 150% (01–15) + 50% (16–31)
+      { id: 'p2', nome: 'Ana Ideal',     ativo: 'Sim' },            // 90% o mês todo
+      { id: 'p3', nome: 'Bruno Livre' },                            // sem campo ativo, 20% o mês todo
+      { id: 'p4', nome: 'Diego Leve',    ativo: 'Sim' },            // 110% o mês todo
+      { id: 'p5', nome: 'Eva Inativa',   ativo: 'Não' },            // inativa
+      { id: 'p6', nome: '',              ativo: 'Sim' },            // sem nome
+      { id: 'p7',                        ativo: 'Sim' }             // nome ausente
+    ];
+    const ALOCACOES = [
+      aloc('a1', 'p1', 'pr1', '2026-12-01', '2026-12-15', 100),
+      aloc('a2', 'p1', 'pr2', '2026-12-01', '2026-12-15', 50),
+      aloc('a3', 'p1', 'pr2', '2026-12-16', '2026-12-31', 50),
+      aloc('a4', 'p2', 'pr1', '2026-12-01', '2026-12-31', 90),
+      aloc('a5', 'p3', 'pr1', '2026-12-01', '2026-12-31', 20),
+      aloc('a6', 'p4', 'pr1', '2026-12-01', '2026-12-31', 60),
+      aloc('a7', 'p4', 'pr2', '2026-12-01', '2026-12-31', 50),
+      aloc('a8', 'p5', 'pr1', '2026-12-01', '2026-12-31', 100),
+      aloc('a9', 'p2', 'pr9', '2026-12-01', '2026-12-31', 50)     // projeto Concluído: ignorado (DV2)
+    ];
+    const DADOS = { profissionais: PROFISSIONAIS, alocacoes: ALOCACOES, projetos: PROJETOS };
+    const calc = () => C.calculateProfessionalCapacity({ ...DADOS, periodo: 'current', hoje: HOJE });
+
+    const HTML_GRAFICO = `
+      <select id="capacity-period-filter"><option value="current" selected>current</option><option value="next">next</option></select>
+      <select id="capacity-sort-filter">
+        <option value="deviation">deviation</option><option value="name">name</option>
+        <option value="overallocation">overallocation</option><option value="underallocation">underallocation</option>
+      </select>
+      <select id="capacity-professional-filter"><option value="all">Todos</option></select>
+      <div id="capacity-chart-wrapper"><canvas id="capacity-chart-canvas"></canvas></div>`;
+
+    function renderCom(sort) {
+      const el = makeDOM(HTML_GRAFICO);
+      State.setMockData(DADOS);
+      document.getElementById('capacity-sort-filter').value = sort;
+      ultimoChart = null;
+      C.renderCapacityChart();
+      return el;
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Cenário 4 — 150%/50%: barra azul 75% + vermelha 50%; tooltip com pico 150%');
+    // ════════════════════════════════════════════════════════════════════════
+    const D = calc();
+    const carla = D.find(x => x.id === 'p1');
+    await test('calculateProfessionalCapacity: allocation 75, peak 150, overallocated, deviation +50', () => {
+      assertEqual(carla.allocation, 75); assertEqual(carla.peak, 150);
+      assertEqual(carla.overallocated, true); assertEqual(carla.deviation, 50);
+    });
+    await test('buildCapacitySeries: azul 75 / vermelha 50', () => {
+      const s = C.buildCapacitySeries([carla]);
+      assertEqual(s.baseAllocation[0], 75); assertEqual(s.overAllocation[0], 50);
+    });
+    await test('Não sobrealocado (Ana 90%): vermelha 0', () => {
+      const s = C.buildCapacitySeries([D.find(x => x.id === 'p2')]);
+      assertEqual(s.baseAllocation[0], 90); assertEqual(s.overAllocation[0], 0);
+    });
+    await test('Tooltip Carla: Capacidade alocada 75% · Pico diário 150% · Desvio +50% · Crítico', () => {
+      assertEqual(C.buildCapacityTooltipLines(carla).join(' | '),
+        'Capacidade alocada: 75% | Pico diário: 150% | Desvio: +50% | 🔴 Crítico - Superalocado');
+    });
+    await test('Tooltip sem sobrealocação não mostra "Pico diário"', () => {
+      const ana = D.find(x => x.id === 'p2');
+      const linhas = C.buildCapacityTooltipLines(ana);
+      assert(!linhas.some(l => l.startsWith('Pico diário')), 'não deveria ter Pico diário');
+      assertEqual(linhas.join(' | '), 'Capacidade alocada: 90% | Desvio: -10% | 🟢 Ideal');
+    });
+    await test('renderCapacityChart: datasets com rótulos/cores/valores do Cenário 4', () => {
+      const el = renderCom('name');
+      try {
+        assert(ultimoChart, 'Chart não instanciado');
+        const { labels, datasets } = ultimoChart.config.data;
+        const i = labels.indexOf('Carla Quatro');
+        assertEqual(datasets[0].label, 'Capacidade alocada (até 100%/dia)');
+        assertEqual(datasets[0].backgroundColor, '#3b82f6');
+        assertEqual(datasets[1].label, 'Pico acima de 100%');
+        assertEqual(datasets[1].backgroundColor, '#ef4444');
+        assertEqual(datasets[0].data[i], 75); assertEqual(datasets[1].data[i], 50);
+      } finally { cleanup(el); }
+    });
+    await test('renderCapacityChart: callback do tooltip mostra "Pico diário: 150%" uma única vez', () => {
+      const el = renderCom('name');
+      try {
+        const cfg = ultimoChart.config;
+        const i = cfg.data.labels.indexOf('Carla Quatro');
+        const cb = cfg.options.plugins.tooltip.callbacks.label;
+        assertEqual(cfg.options.plugins.tooltip.mode, 'index');
+        assert(cb({ datasetIndex: 0, dataIndex: i }).includes('Pico diário: 150%'));
+        assertEqual(cb({ datasetIndex: 1, dataIndex: i }), null, 'linha duplicada no 2º dataset');
+      } finally { cleanup(el); }
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Ordenações sobre o novo deviation (RN-007)');
+    // ════════════════════════════════════════════════════════════════════════
+    // deviations: Carla +50, Diego +10 (pico 110), Ana -10, Bruno -80
+    const nomes = arr => arr.map(x => x.name).join('|');
+    await test('Superalocação: sobrealocados primeiro (Carla, Diego, Ana, Bruno)', () => {
+      assertEqual(nomes(C.sortCapacityData(D, 'overallocation')), 'Carla Quatro|Diego Leve|Ana Ideal|Bruno Livre');
+    });
+    await test('Subalocação: menor deviation primeiro (Bruno, Ana, Diego, Carla)', () => {
+      assertEqual(nomes(C.sortCapacityData(D, 'underallocation')), 'Bruno Livre|Ana Ideal|Diego Leve|Carla Quatro');
+    });
+    await test('Nome: ordem alfabética', () => {
+      assertEqual(nomes(C.sortCapacityData(D, 'name')), 'Ana Ideal|Bruno Livre|Carla Quatro|Diego Leve');
+    });
+    await test('Maior Desvio: |deviation| desc (Bruno 80, Carla 50, ...)', () => {
+      assertEqual(nomes(C.sortCapacityData(D, 'deviation')).split('|').slice(0, 2).join('|'), 'Bruno Livre|Carla Quatro');
+    });
+    await test('sortCapacityData não altera o array original', () => {
+      const antes = nomes(D); C.sortCapacityData(D, 'name'); assertEqual(nomes(D), antes);
+    });
+    await test('renderCapacityChart respeita o filtro "Superalocação" nos labels', () => {
+      const el = renderCom('overallocation');
+      try { assertEqual(ultimoChart.config.data.labels.join('|'), 'Carla Quatro|Diego Leve|Ana Ideal|Bruno Livre'); }
+      finally { cleanup(el); }
+    });
+
+    // ════════════════════════════════════════════════════════════════════════
+    suite('Filtro Profissional (DV3): ativo !== "Não" e nome válido');
+    // ════════════════════════════════════════════════════════════════════════
+    await test('Gráfico: sem ativo aparece; ativo "Não" e sem nome não aparecem', () => {
+      const ids = D.map(x => x.id).sort().join(',');
+      assertEqual(ids, 'p1,p2,p3,p4');
+    });
+    await test('populateCapacityFilters: mesmo conjunto do gráfico, ordenado, sem TypeError', () => {
+      const el = makeDOM(HTML_GRAFICO);
+      try {
+        State.setMockData(DADOS);
+        C.populateCapacityFilters();
+        const opts = [...document.getElementById('capacity-professional-filter').options];
+        assertEqual(opts[0].value, 'all');
+        assertEqual(opts.slice(1).map(o => o.textContent).join('|'), 'Ana Ideal|Bruno Livre|Carla Quatro|Diego Leve');
+        assert(!opts.some(o => o.value === 'p5'), 'inativo no filtro');
+      } finally { cleanup(el); }
+    });
+    await test('filterCapacityProfessionals tolera lista nula/itens nulos', () => {
+      assertEqual(C.filterCapacityProfessionals(null).length, 0);
+      assertEqual(C.filterCapacityProfessionals([null, { id: 'x', nome: 'Zé' }]).length, 1);
+    });
+
+    // ── Render ──────────────────────────────────────────────────────────────
+    console.warn = realWarn;
+    globalThis.Date = RealDate;
+    document.getElementById('loading').remove();
+    const pass = results.filter(r => r.ok).length, fail = results.length - pass;
+    document.getElementById('summary').innerHTML =
+      `<span class="s-pass">✅ ${pass} passaram</span><span class="s-fail">❌ ${fail} falharam</span><span>Total: ${results.length}</span>`;
+    const bySuite = {};
+    for (const r of results) (bySuite[r.suite] ||= []).push(r);
+    document.getElementById('results').innerHTML = Object.entries(bySuite).map(([s, rs]) => `
+      <h2>${s}</h2><div class="suite">${rs.map(r => `
+        <div class="test ${r.ok ? 'pass' : 'fail'}"><span class="icon">${r.ok ? '✅' : '❌'}</span>
+          <div class="msg">${r.name}${r.ok ? '' : `<div class="detail">${r.error}</div>`}</div></div>`).join('')}
+      </div>`).join('');
+    document.title = `CAPACITY QA — ${pass}/${results.length}`;
+    window.__QA_RESULTS__ = results;
+  </script>
+</body>
+</html>

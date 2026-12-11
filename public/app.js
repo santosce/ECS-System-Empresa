@@ -238,6 +238,8 @@ function setupFirestoreListeners() {
         updateTablesView();
         if (typeof populateDashboardFilters === 'function') populateDashboardFilters();
         populateTimelineFilters();
+        // DV2: projeto Concluído deixa de contar na capacidade — redesenha na hora
+        renderCapacityChart();
     });
     firestoreUnsubscribers.push(unsubProj);
 
